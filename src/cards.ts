@@ -107,7 +107,7 @@ export function buildSteamCandidatesMessage(session: SteamSearchSession): Outgoi
         ? hit.discountPct > 0
           ? `${formatPriceCents(hit.priceCents, hit.currency)} (-${hit.discountPct}%)`
           : formatPriceCents(hit.priceCents, hit.currency)
-        : '暂无定价'
+        : '免费/暂无定价'
 
     mdLines.push(`**${num}. ${escapeMarkdown(hit.name)}**（AppID \`${hit.appid}\`）`)
     mdLines.push(`现价：${pricePart}`)

@@ -1,6 +1,6 @@
 /**
  * 严格 SSRF 防护模块：校验所有用户提供的域名、IP 与 HTTP(S) URL，
- * 拦截回环、内网、链路本地、云元数据、CGNAT、保留段、组播及非 http(s) 协议。
+ * 拦截回环、内网、链路本地、云元数据、CGNAT、保留段、特殊用途 IPv6、组播及非 http(s) 协议。
  */
 
 export type SsrfValidationResult =
@@ -30,19 +30,28 @@ const BLOCKED_SUFFIXES = [
   '.corp',
 ]
 
+/**
+ * 解析 IPv4 单个段（先去前导零再检长度，防止 `00000000000000000177.0.0.1` 或
+ * `0x0000000000000007f.0.0.1` 绕过长度上限被误放行）。
+ */
 function parseIpv4Part(part: string): number | null {
-  if (!part || part.length > 16) return null
+  if (!part) return null
   if (/^0x[0-9a-f]+$/i.test(part)) {
-    const val = Number.parseInt(part.slice(2), 16)
+    const digits = part.slice(2).replace(/^0+/, '') || '0'
+    if (digits.length > 8) return null
+    const val = Number.parseInt(digits, 16)
     return Number.isSafeInteger(val) && val >= 0 ? val : null
   }
   if (/^0[0-7]+$/.test(part)) {
-    const val = Number.parseInt(part, 8)
-    return Number.isSafeInteger(val) && val >= 0 ? val : null
+    const digits = part.replace(/^0+/, '') || '0'
+    if (digits.length > 11) return null
+    const val = Number.parseInt(digits, 8)
+    return Number.isSafeInteger(val) && val >= 0 && val <= 0xffffffff ? val : null
   }
   if (/^(?:0|[1-9][0-9]*)$/.test(part)) {
+    if (part.length > 10) return null
     const val = Number.parseInt(part, 10)
-    return Number.isSafeInteger(val) && val >= 0 ? val : null
+    return Number.isSafeInteger(val) && val >= 0 && val <= 0xffffffff ? val : null
   }
   return null
 }
@@ -94,6 +103,7 @@ export function isBlockedIpv4Uint32(ip: number): boolean {
   if (a === 172 && b >= 16 && b <= 31) return true // 172.16.0.0/12
   if (a === 192 && b === 0 && c === 0) return true // 192.0.0.0/24
   if (a === 192 && b === 0 && c === 2) return true // 192.0.2.0/24 (TEST-NET-1)
+  if (a === 192 && b === 88 && c === 99) return true // 192.88.99.0/24 (6to4 relay anycast)
   if (a === 192 && b === 168) return true // 192.168.0.0/16
   if (a === 198 && (b === 18 || b === 19)) return true // 198.18.0.0/15
   if (a === 198 && b === 51 && c === 100) return true // 198.51.100.0/24 (TEST-NET-2)
@@ -108,7 +118,6 @@ export function parseIpv6ToGroups(raw: string): number[] | null {
   if (text.startsWith('[') && text.endsWith(']')) {
     text = text.slice(1, -1)
   }
-  // 去掉可能带的 zone id（如 fe80::1%eth0）
   const zoneIdx = text.indexOf('%')
   if (zoneIdx >= 0) text = text.slice(0, zoneIdx)
   if (!text.includes(':')) return null
@@ -123,7 +132,6 @@ export function parseIpv6ToGroups(raw: string): number[] | null {
     for (let i = 0; i < tokens.length; i++) {
       const tok = tokens[i]!
       if (tok.includes('.')) {
-        // 嵌套 IPv4 只允许出现在最后一段
         if (i !== tokens.length - 1) return null
         const v4 = parseIpv4ToUint32(tok)
         if (v4 === null) return null
@@ -160,9 +168,7 @@ export function isBlockedIpv6Groups(g: readonly number[]): boolean {
   const g7 = g[7]!
 
   const allZeroPrefix6 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0
-  // ::/128 (unspecified) & ::1/128 (loopback)
-  if (allZeroPrefix6 && g6 === 0 && (g7 === 0 || g7 === 1)) return true
-  // ::/96 (IPv4-compatible)
+  // ::/128 (unspecified), ::1/128 (loopback), ::/96 (IPv4-compatible)
   if (allZeroPrefix6) return true
   // ::ffff:0:0/96 (IPv4-mapped IPv6)
   if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
@@ -184,6 +190,12 @@ export function isBlockedIpv6Groups(g: readonly number[]): boolean {
   }
   // 100::/64 (discard)
   if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true
+  // 2001::/32 (Teredo)
+  if (g0 === 0x2001 && g1 === 0x0000) return true
+  // 2001:2::/48 (benchmarking)
+  if (g0 === 0x2001 && g1 === 0x0002 && g2 === 0x0000) return true
+  // 2001:10::/28 (ORCHID) & 2001:20::/28 (ORCHIDv2)
+  if (g0 === 0x2001 && ((g1 & 0xfff0) === 0x0010 || (g1 & 0xfff0) === 0x0020)) return true
   // 2001:db8::/32 (documentation)
   if (g0 === 0x2001 && g1 === 0x0db8) return true
   // 2002::/16 (6to4)
@@ -210,7 +222,9 @@ export function isPrivateOrReservedIp(host: string): boolean {
   return false
 }
 
-const VALID_HOSTNAME_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
+/** 顶级域（TLD）必须为纯字母（2-63）或 Punycode（xn--...），禁止全数字 TLD（如 127.0.0.08） */
+const VALID_HOSTNAME_RE =
+  /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?)$/
 
 export function validatePublicHostname(rawHost: string): { ok: true; hostname: string } | { ok: false; reason: string } {
   const trimmed = rawHost.trim().toLowerCase().replace(/\.+$/, '')
@@ -239,7 +253,7 @@ export function validatePublicHostname(rawHost: string): { ok: true; hostname: s
     return { ok: true, hostname: bare }
   }
 
-  // 3. IPv4 字面量（含八进制/十六进制/整数/简写形式）
+  // 3. IPv4 字面量（含超长前导零八进制/十六进制/整数/简写形式）
   const v4 = parseIpv4ToUint32(trimmed)
   if (v4 !== null) {
     if (isBlockedIpv4Uint32(v4)) {
@@ -249,7 +263,7 @@ export function validatePublicHostname(rawHost: string): { ok: true; hostname: s
     return { ok: true, hostname: canonical }
   }
 
-  // 4. 公网域名必须至少两段（拒绝单标签内网名如 redis / metadata）且合法 DNS 标签
+  // 4. 公网域名必须至少两段且 TLD 非纯数字（拦截 127.0.0.08、单标签内网名等）
   if (!VALID_HOSTNAME_RE.test(trimmed)) {
     return { ok: false, reason: `非法公网域名：${trimmed}` }
   }
@@ -323,7 +337,6 @@ export function validateHostPort(
     const firstColon = input.indexOf(':')
     const lastColon = input.lastIndexOf(':')
     if (firstColon >= 0 && firstColon !== lastColon) {
-      // 裸 IPv6（无端口）
       hostPart = input
     } else if (firstColon >= 0) {
       hostPart = input.slice(0, firstColon)

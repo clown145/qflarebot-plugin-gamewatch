@@ -1,5 +1,6 @@
-import type { PluginDB } from '@qqbot/sdk'
+import type { DBStatement, PluginDB } from '@qqbot/sdk'
 import {
+  IDEM_TTL_MS,
   makeProbeKey,
   makeServerSubKey,
   makeSteamCacheKey,
@@ -53,7 +54,6 @@ CREATE TABLE IF NOT EXISTS {steam_subs} (
   created_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS {steam_subs_target} ON {steam_subs}(scene, target_id);
-CREATE UNIQUE INDEX IF NOT EXISTS {steam_subs_idem} ON {steam_subs}(idempotency_key) WHERE idempotency_key IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS {server_states} (
   probe_key TEXT PRIMARY KEY,
@@ -87,7 +87,16 @@ CREATE TABLE IF NOT EXISTS {server_subs} (
   created_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS {server_subs_target} ON {server_subs}(scene, target_id);
-CREATE UNIQUE INDEX IF NOT EXISTS {server_subs_idem} ON {server_subs}(idempotency_key) WHERE idempotency_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS {idem_keys} (
+  scene TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  idem_key TEXT NOT NULL,
+  action TEXT NOT NULL,
+  result_json TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  PRIMARY KEY (scene, target_id, idem_key)
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS {search_sessions} (
   id TEXT PRIMARY KEY,
@@ -135,6 +144,65 @@ export async function setMetaNumbers(db: PluginDB, entries: ReadonlyArray<readon
     `INSERT INTO {meta} (key, val) VALUES ${tuples} ON CONFLICT(key) DO UPDATE SET val = excluded.val`,
     ...params,
   )
+}
+
+// ---------- Scoped Idempotency Keys (add & remove, cross-tenant isolated) ----------
+
+export async function loadIdempotencyRecord<T>(
+  db: PluginDB,
+  scene: ChatScene,
+  targetId: string,
+  idemKey: string,
+  now = Date.now(),
+): Promise<{ action: string; result: T } | null> {
+  if (!idemKey) return null
+  const row = await db.first<{ action: string; result_json: string; expires_at: number }>(
+    'SELECT action, result_json, expires_at FROM {idem_keys} WHERE scene = ? AND target_id = ? AND idem_key = ?',
+    scene,
+    targetId,
+    idemKey,
+  )
+  if (!row || row.expires_at <= now) return null
+  try {
+    return { action: row.action, result: JSON.parse(row.result_json) as T }
+  } catch {
+    return null
+  }
+}
+
+export async function saveIdempotencyRecord(
+  db: PluginDB,
+  params: {
+    scene: ChatScene
+    targetId: string
+    idemKey: string
+    action: string
+    result: unknown
+    ttlMs?: number
+    now?: number
+  },
+): Promise<void> {
+  const now = params.now ?? Date.now()
+  const expiresAt = now + Math.max(60_000, params.ttlMs ?? IDEM_TTL_MS)
+  await db.run(
+    `INSERT INTO {idem_keys} (scene, target_id, idem_key, action, result_json, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(scene, target_id, idem_key) DO UPDATE SET
+       action = excluded.action,
+       result_json = excluded.result_json,
+       expires_at = excluded.expires_at`,
+    params.scene,
+    params.targetId,
+    params.idemKey,
+    params.action,
+    JSON.stringify(params.result),
+    expiresAt,
+  )
+}
+
+export async function purgeExpiredIdemKeys(db: PluginDB, now = Date.now()): Promise<number> {
+  const res = await db.run('DELETE FROM {idem_keys} WHERE expires_at <= ?', now)
+  return res.changes
 }
 
 // ---------- Search Sessions ----------
@@ -231,7 +299,6 @@ export async function getSteamGamesCacheBatch(
 ): Promise<Map<string, SteamGameRecord>> {
   const map = new Map<string, SteamGameRecord>()
   if (cacheKeys.length === 0) return map
-  // 单条 SQL 绑定不超过 100 个，每批最多查 80 个 key
   for (let i = 0; i < cacheKeys.length; i += 80) {
     const chunk = cacheKeys.slice(i, i + 80)
     const placeholders = chunk.map(() => '?').join(', ')
@@ -246,8 +313,9 @@ export async function getSteamGamesCacheBatch(
   return map
 }
 
-export async function upsertSteamGames(db: PluginDB, games: readonly SteamGameRecord[]): Promise<void> {
-  if (games.length === 0) return
+export async function upsertSteamGames(db: PluginDB, games: readonly SteamGameRecord[]): Promise<number> {
+  if (games.length === 0) return 0
+  let statementsExecuted = 0
   // 13 列/行，7 行 = 91 绑定参数（安全低于 D1 100 绑定限制）
   for (let i = 0; i < games.length; i += 7) {
     const chunk = games.slice(i, i + 7)
@@ -291,7 +359,9 @@ export async function upsertSteamGames(db: PluginDB, games: readonly SteamGameRe
          updated_at = excluded.updated_at`,
       ...params,
     )
+    statementsExecuted += 1
   }
+  return statementsExecuted
 }
 
 // ---------- Steam Subscriptions ----------
@@ -339,15 +409,6 @@ export async function getSteamSubByKey(db: PluginDB, subKey: string): Promise<St
   return row ? mapSteamSubRow(row) : null
 }
 
-export async function getSteamSubByIdempotencyKey(
-  db: PluginDB,
-  idempotencyKey: string,
-): Promise<SteamSubscription | null> {
-  if (!idempotencyKey) return null
-  const row = await db.first<SteamSubRow>('SELECT * FROM {steam_subs} WHERE idempotency_key = ?', idempotencyKey)
-  return row ? mapSteamSubRow(row) : null
-}
-
 export async function countSteamSubsForTarget(db: PluginDB, scene: ChatScene, targetId: string): Promise<number> {
   const row = await db.first<{ n: number }>(
     'SELECT COUNT(*) AS n FROM {steam_subs} WHERE scene = ? AND target_id = ?',
@@ -392,6 +453,7 @@ export async function upsertSteamSub(
 ): Promise<SteamSubscription> {
   const now = input.now ?? Date.now()
   const subKey = makeSteamSubKey(input.scene, input.targetId, input.appid)
+  // 若商店区域、提醒模式或目标价变更，清空旧提醒状态，使新规则能立即评估生效
   await db.run(
     `INSERT INTO {steam_subs} (
        sub_key, scene, target_id, appid, country, game_name, mode, target_cents,
@@ -402,6 +464,20 @@ export async function upsertSteamSub(
        game_name = excluded.game_name,
        mode = excluded.mode,
        target_cents = excluded.target_cents,
+       last_notified_cents = CASE
+         WHEN country != excluded.country
+           OR mode != excluded.mode
+           OR COALESCE(target_cents, -1) != COALESCE(excluded.target_cents, -1)
+         THEN NULL
+         ELSE last_notified_cents
+       END,
+       last_notified_at = CASE
+         WHEN country != excluded.country
+           OR mode != excluded.mode
+           OR COALESCE(target_cents, -1) != COALESCE(excluded.target_cents, -1)
+         THEN NULL
+         ELSE last_notified_at
+       END,
        fail_count = 0,
        paused = 0,
        idempotency_key = COALESCE(excluded.idempotency_key, idempotency_key)`,
@@ -425,32 +501,44 @@ export async function deleteSteamSub(db: PluginDB, subKey: string): Promise<bool
   return res.changes > 0
 }
 
-export async function recordSteamNotifySuccess(
-  db: PluginDB,
-  subKey: string,
-  priceCents: number,
-  now: number,
-): Promise<void> {
-  await db.run(
-    'UPDATE {steam_subs} SET last_notified_cents = ?, last_notified_at = ?, fail_count = 0 WHERE sub_key = ?',
-    priceCents,
-    now,
-    subKey,
-  )
-}
+export type SteamSubBatchUpdate =
+  | { kind: 'notified'; subKey: string; priceCents: number; now: number }
+  | { kind: 'failed'; subKey: string; nextFailCount: number; pause: boolean }
 
-export async function recordSteamNotifyFailure(
+/** 批量应用 Steam 订阅推送结果与退促周期复位，减少 D1 往返次数 */
+export async function applySteamSubUpdates(
   db: PluginDB,
-  subKey: string,
-  nextFailCount: number,
-  pause: boolean,
+  updates: readonly SteamSubBatchUpdate[],
+  resetPriceSubKeys: readonly string[],
 ): Promise<void> {
-  await db.run(
-    'UPDATE {steam_subs} SET fail_count = ?, paused = ? WHERE sub_key = ?',
-    nextFailCount,
-    pause ? 1 : 0,
-    subKey,
-  )
+  const stmts: DBStatement[] = []
+  if (resetPriceSubKeys.length > 0) {
+    // 促销结束时仅清空 last_notified_cents，保留 last_notified_at 供冷却窗口防止短暂抖动重复提醒
+    for (let i = 0; i < resetPriceSubKeys.length; i += 80) {
+      const chunk = resetPriceSubKeys.slice(i, i + 80)
+      const placeholders = chunk.map(() => '?').join(', ')
+      stmts.push({
+        sql: `UPDATE {steam_subs} SET last_notified_cents = NULL WHERE sub_key IN (${placeholders})`,
+        params: chunk,
+      })
+    }
+  }
+  for (const u of updates) {
+    if (u.kind === 'notified') {
+      stmts.push({
+        sql: 'UPDATE {steam_subs} SET last_notified_cents = ?, last_notified_at = ?, fail_count = 0 WHERE sub_key = ?',
+        params: [u.priceCents, u.now, u.subKey],
+      })
+    } else {
+      stmts.push({
+        sql: 'UPDATE {steam_subs} SET fail_count = ?, paused = ? WHERE sub_key = ?',
+        params: [u.nextFailCount, u.pause ? 1 : 0, u.subKey],
+      })
+    }
+  }
+  if (stmts.length > 0) {
+    await db.batch(stmts)
+  }
 }
 
 // ---------- Server States ----------
@@ -516,8 +604,9 @@ export async function getServerStatesBatch(
   return map
 }
 
-export async function upsertServerStates(db: PluginDB, states: readonly ServerStateRecord[]): Promise<void> {
-  if (states.length === 0) return
+export async function upsertServerStates(db: PluginDB, states: readonly ServerStateRecord[]): Promise<number> {
+  if (states.length === 0) return 0
+  let statementsExecuted = 0
   // 11 列/行，8 行 = 88 绑定参数（<= 100）
   for (let i = 0; i < states.length; i += 8) {
     const chunk = states.slice(i, i + 8)
@@ -552,7 +641,9 @@ export async function upsertServerStates(db: PluginDB, states: readonly ServerSt
          last_checked_at = excluded.last_checked_at`,
       ...params,
     )
+    statementsExecuted += 1
   }
+  return statementsExecuted
 }
 
 // ---------- Server Subscriptions ----------
@@ -606,15 +697,6 @@ export async function getServerSubByAlias(
     'SELECT * FROM {server_subs} WHERE sub_key = ?',
     makeServerSubKey(scene, targetId, alias),
   )
-  return row ? mapServerSubRow(row) : null
-}
-
-export async function getServerSubByIdempotencyKey(
-  db: PluginDB,
-  idempotencyKey: string,
-): Promise<ServerSubscription | null> {
-  if (!idempotencyKey) return null
-  const row = await db.first<ServerSubRow>('SELECT * FROM {server_subs} WHERE idempotency_key = ?', idempotencyKey)
   return row ? mapServerSubRow(row) : null
 }
 
@@ -741,32 +823,43 @@ export async function listActiveServerSubsByProbeKeys(
   probeKeys: readonly string[],
 ): Promise<ServerSubscription[]> {
   if (probeKeys.length === 0) return []
-  const placeholders = probeKeys.map(() => '?').join(', ')
-  const rows = await db.all<ServerSubRow>(
-    `SELECT * FROM {server_subs} WHERE paused = 0 AND probe_key IN (${placeholders}) ORDER BY created_at ASC`,
-    ...probeKeys,
-  )
-  return rows.map(mapServerSubRow)
+  const out: ServerSubscription[] = []
+  for (let i = 0; i < probeKeys.length; i += 80) {
+    const chunk = probeKeys.slice(i, i + 80)
+    const placeholders = chunk.map(() => '?').join(', ')
+    const rows = await db.all<ServerSubRow>(
+      `SELECT * FROM {server_subs} WHERE paused = 0 AND probe_key IN (${placeholders}) ORDER BY created_at ASC`,
+      ...chunk,
+    )
+    for (const row of rows) out.push(mapServerSubRow(row))
+  }
+  return out
 }
 
-export async function updateServerSubAnnouncement(
+export interface ServerSubAnnouncementUpdate {
+  subKey: string
+  lastAnnouncedOnline: boolean | null
+  lastAnnouncedOccupied: boolean | null
+  failCount: number
+  paused: boolean
+}
+
+export async function applyServerSubUpdates(
   db: PluginDB,
-  subKey: string,
-  params: {
-    lastAnnouncedOnline: boolean | null
-    lastAnnouncedOccupied: boolean | null
-    failCount: number
-    paused: boolean
-  },
+  updates: readonly ServerSubAnnouncementUpdate[],
 ): Promise<void> {
-  await db.run(
-    `UPDATE {server_subs}
-     SET last_announced_online = ?, last_announced_occupied = ?, fail_count = ?, paused = ?
-     WHERE sub_key = ?`,
-    params.lastAnnouncedOnline === null ? null : params.lastAnnouncedOnline ? 1 : 0,
-    params.lastAnnouncedOccupied === null ? null : params.lastAnnouncedOccupied ? 1 : 0,
-    params.failCount,
-    params.paused ? 1 : 0,
-    subKey,
-  )
+  if (updates.length === 0) return
+  const stmts: DBStatement[] = updates.map((u) => ({
+    sql: `UPDATE {server_subs}
+          SET last_announced_online = ?, last_announced_occupied = ?, fail_count = ?, paused = ?
+          WHERE sub_key = ?`,
+    params: [
+      u.lastAnnouncedOnline === null ? null : u.lastAnnouncedOnline ? 1 : 0,
+      u.lastAnnouncedOccupied === null ? null : u.lastAnnouncedOccupied ? 1 : 0,
+      u.failCount,
+      u.paused ? 1 : 0,
+      u.subKey,
+    ],
+  }))
+  await db.batch(stmts)
 }

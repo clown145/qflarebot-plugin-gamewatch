@@ -97,8 +97,8 @@ export const CONFIG_SCHEMA: JsonSchema = {
     },
     notify_cooldown_hours: {
       type: 'integer',
-      title: 'Steam 同价提醒冷却时间（小时）',
-      description: '同一游戏维持同一折扣价时，在此冷却期内不重复推送；若价格继续下降则会立即推送。',
+      title: 'Steam 新促销提醒冷却时间（小时）',
+      description: '同一轮折扣只推送一次（若再降价则立即提醒）；折扣结束后的冷却期内不因短暂波动重复推送。',
       minimum: 1,
       maximum: 168,
       default: DEFAULT_CONFIG.notify_cooldown_hours,
@@ -241,9 +241,80 @@ export interface ServerSubscription {
 
 export const MAX_PUSH_FAILURES = 5
 export const MAX_STEAM_POLL_GAMES = 50
-export const MAX_SERVER_POLL_PER_TICK = 15
+export const MAX_SERVER_POLL_PER_TICK = 8
+export const MAX_SUBREQUESTS_PER_TICK = 32
+export const MAX_PROACTIVE_SENDS_PER_TICK = 8
 export const SESSION_TTL_MS = 30 * 60_000
 export const CLEANUP_INTERVAL_MS = 30 * 60_000
+export const IDEM_TTL_MS = 24 * 3600_000
+
+/**
+ * 单次定时任务子请求预算追踪器：
+ * 为 Workers 免费版 50 子请求硬上限预留充足框架余量（默认软预算 32，主动推送上限 8）。
+ */
+export class SubrequestBudget {
+  private used: number
+  readonly limit: number
+  private sends = 0
+  readonly maxSends: number
+
+  constructor(limit = MAX_SUBREQUESTS_PER_TICK, maxSends = MAX_PROACTIVE_SENDS_PER_TICK, initialUsed = 0) {
+    this.limit = limit
+    this.maxSends = maxSends
+    this.used = initialUsed
+  }
+
+  get spent(): number {
+    return this.used
+  }
+
+  get sendsUsed(): number {
+    return this.sends
+  }
+
+  get remaining(): number {
+    return Math.max(0, this.limit - this.used)
+  }
+
+  canSpend(cost = 1): boolean {
+    return this.used + cost <= this.limit
+  }
+
+  spend(cost = 1): boolean {
+    if (this.used + cost > this.limit) return false
+    this.used += cost
+    return true
+  }
+
+  canSendMessage(totalCost = 3): boolean {
+    return this.sends < this.maxSends && this.used + totalCost <= this.limit
+  }
+
+  recordSendMessage(totalCost = 3): void {
+    this.sends += 1
+    this.used += totalCost
+  }
+}
+
+export function createAbortError(reason?: unknown): Error {
+  if (reason instanceof Error) {
+    if (reason.name !== 'AbortError') {
+      const wrapped = new Error(reason.message || '请求已取消')
+      wrapped.name = 'AbortError'
+      return wrapped
+    }
+    return reason
+  }
+  const err = new Error(typeof reason === 'string' && reason.trim() ? reason : '请求已取消或超时')
+  err.name = 'AbortError'
+  return err
+}
+
+export function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw createAbortError(signal.reason)
+  }
+}
 
 const VALID_COUNTRIES: readonly SteamCountry[] = ['CN', 'HK', 'TW', 'US', 'JP']
 
@@ -436,13 +507,15 @@ export function generateShortId(length = 8): string {
   return out
 }
 
-/** 带超时的 fetch 封装，同时支持外部 AbortSignal（如 Agent 工具取消/超时） */
+/** 带超时的 fetch 封装，同时传播外部 AbortSignal（如 Agent 工具取消/超时） */
 export async function fetchWithTimeout(
   url: string,
   init: RequestInit,
   timeoutMs: number,
   externalSignal?: AbortSignal,
 ): Promise<Response> {
+  throwIfAborted(externalSignal)
+
   const safeTimeout = clampInt(timeoutMs, DEFAULT_CONFIG.request_timeout_ms, 1500, 15000)
   const controller = new AbortController()
   let timedOut = false
@@ -452,19 +525,16 @@ export async function fetchWithTimeout(
   }, safeTimeout)
 
   const onExternalAbort = () => {
-    controller.abort(externalSignal?.reason ?? new Error('请求已取消'))
+    controller.abort(createAbortError(externalSignal?.reason))
   }
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      clearTimeout(timer)
-      throw externalSignal.reason instanceof Error ? externalSignal.reason : new Error('请求已取消')
-    }
-    externalSignal.addEventListener('abort', onExternalAbort, { once: true })
-  }
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true })
 
   try {
     return await fetch(url, { ...init, signal: controller.signal })
   } catch (err) {
+    if (externalSignal?.aborted) {
+      throw createAbortError(externalSignal.reason)
+    }
     if (timedOut) {
       throw new Error(`请求超时（>${safeTimeout}ms）`)
     }

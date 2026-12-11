@@ -30,10 +30,10 @@ import {
   listServerSubsForTarget,
   listSteamSubsForTarget,
   loadSearchSession,
+  purgeExpiredIdemKeys,
   purgeExpiredSessions,
   saveSearchSession,
   setMetaNumbers,
-  type MetaKey,
 } from './store.js'
 import {
   clampInt,
@@ -43,11 +43,14 @@ import {
   DEFAULT_CONFIG,
   generateShortId,
   isValidChatScene,
+  MAX_PROACTIVE_SENDS_PER_TICK,
+  MAX_SUBREQUESTS_PER_TICK,
   normalizeCountry,
   normalizeEvents,
   parseServerType,
   serverTypeLabel,
   SESSION_TTL_MS,
+  SubrequestBudget,
   type Config,
   type ServerEventFlag,
   type ServerType,
@@ -75,7 +78,7 @@ export type {
   SteamSubscription,
 } from './types.js'
 
-/** 统一回复封装：频道场景自动降级纯文本，群聊/单聊带按钮失败时自动回退纯文本 */
+/** 统一回复封装：频道场景自动降级纯文本，带按钮失败时自动回退纯文本，纯文本失败也记录告警日志 */
 async function replySafe(session: Session, ctx: PluginContext<Config>, message: OutgoingMessage): Promise<void> {
   const payload: OutgoingMessage =
     session.scene === 'guild' || session.scene === 'guild_dm'
@@ -85,13 +88,29 @@ async function replySafe(session: Session, ctx: PluginContext<Config>, message: 
       : message
 
   const res = await session.reply(payload)
-  if (!res.ok && typeof payload !== 'string' && payload.keyboard && payload.text) {
-    ctx.logger.warn('带按钮消息发送失败，自动回退纯文本', {
+  if (!res.ok) {
+    if (typeof payload !== 'string' && payload.keyboard && payload.text) {
+      ctx.logger.warn('带按钮消息发送失败，自动回退纯文本', {
+        status: res.status,
+        code: res.code,
+        error: res.error,
+      })
+      const fallback = await session.reply(payload.text)
+      if (!fallback.ok) {
+        ctx.logger.warn('纯文本回退消息发送失败', {
+          status: fallback.status,
+          code: fallback.code,
+          error: fallback.error,
+        })
+      }
+      return
+    }
+    ctx.logger.warn('回复消息发送失败', {
+      scene: session.scene,
       status: res.status,
       code: res.code,
       error: res.error,
     })
-    await session.reply(payload.text)
   }
 }
 
@@ -104,7 +123,12 @@ function parseExplicitTargetPrice(token: string): number | null {
 }
 
 function isExplicitPriceToken(token: string): boolean {
-  return /^(?:<=|≤|¥|￥|\$)\d+(?:\.\d{1,2})?(?:元|块)?$/.test(token.trim()) || /^\d+(?:\.\d{1,2})?(?:元|块)$/.test(token.trim()) || /^\d+\.\d{1,2}$/.test(token.trim())
+  const trimmed = token.trim()
+  return (
+    /^(?:<=|≤|¥|￥|\$)\d+(?:\.\d{1,2})?(?:元|块)?$/.test(trimmed) ||
+    /^\d+(?:\.\d{1,2})?(?:元|块)$/.test(trimmed) ||
+    /^\d+\.\d{1,2}$/.test(trimmed)
+  )
 }
 
 function parseSteamSubArgs(argText: string): {
@@ -130,11 +154,12 @@ function parseSteamSubArgs(argText: string): {
 
   const priceVal = parseExplicitTargetPrice(last)
   if (priceVal !== null) {
-    // 首位是数字 AppID，或尾词带明确货币/比较符/小数，或前缀无 ASCII 字母（如「艾尔登法环 150」），直接按目标价解析
-    if (parseAppId(prefix) !== null || isExplicitPriceToken(last) || !/[a-zA-Z]/.test(prefix)) {
+    // 仅当首位为数字 AppID 或尾词带明确价格标记（<=99、¥99、99元、99.5）时直接按目标价解析；
+    // 裸整数后缀（不论中英文，如「赛博朋克 2077」「生化危机 4」「Cyberpunk 2077」vs「艾尔登法环 150」）
+    // 统一先按完整名称搜索，无命中时再回退拆分为「前缀 + 目标价」
+    if (parseAppId(prefix) !== null || isExplicitPriceToken(last)) {
       return { query: prefix, mode: 'target_price', targetPrice: priceVal }
     }
-    // 兼容英文名带数字（如 Cyberpunk 2077 vs Elden Ring 150）：先搜全称，搜不到再拆尾数为目标价
     return { query: argText.trim(), fallbackNumericSplit: { query: prefix, targetPrice: priceVal } }
   }
 
@@ -220,19 +245,22 @@ function parseServerSubArgs(args: readonly string[]): ParsedServerSubArgs | { ok
   return { ok: true, alias, address, type: serverType, events }
 }
 
+const RETRYABLE_ERROR_CODES = new Set(['UPSTREAM_ERROR', 'TIMEOUT', 'NETWORK_ERROR', 'RATE_LIMITED'])
+
 function toToolResult<T extends { ok: boolean; error?: string; code?: string }>(
   result: T,
-  retryable = false,
+  allowRetry = false,
 ): PluginToolResult {
   if (result.ok) {
     return { status: 'success', output: result }
   }
+  const code = result.code ?? 'OPERATION_FAILED'
   return {
     status: 'failed',
     error: {
-      code: result.code ?? 'OPERATION_FAILED',
+      code,
       message: result.error ?? '操作失败',
-      retryable,
+      retryable: allowRetry && RETRYABLE_ERROR_CODES.has(code),
     },
   }
 }
@@ -269,25 +297,32 @@ const handleSteamPickButton: ButtonHandler<Config> = async ({ session, ctx, butt
 const handleSteamSubButton: ButtonHandler<Config> = async ({ session, ctx, buttonData }) => {
   const [modeRaw, appidRaw, countryRaw] = buttonData.split(':')
   const appid = parseAppId(appidRaw ?? '')
-  const mode: SteamSubMode | null =
-    modeRaw === 'hist_low' || modeRaw === 'any_sale' ? modeRaw : null
+  const mode: SteamSubMode | null = modeRaw === 'hist_low' || modeRaw === 'any_sale' ? modeRaw : null
   if (!appid || !mode) return 1
+
+  const country: SteamCountry = normalizeCountry(
+    countryRaw,
+    normalizeCountry(ctx.config.steam_country, DEFAULT_CONFIG.steam_country),
+  )
 
   const svc = createGameWatchService(ctx)
   const res = await svc.manageSteamSubscription(
-    { action: 'add', query: String(appid), mode },
+    { action: 'add', query: String(appid), country, mode },
     { scene: session.scene, targetId: session.targetId, userId: session.userId },
   )
   if (!res.ok || !res.subscription) {
     await replySafe(session, ctx, `订阅失败：${res.error ?? '未知错误'}`)
     return
   }
-  const country: SteamCountry = normalizeCountry(countryRaw ?? res.subscription.country)
-  const modeText = formatSteamSubMode(res.subscription.mode, res.subscription.targetCents, countryCurrency(country))
+  const modeText = formatSteamSubMode(
+    res.subscription.mode,
+    res.subscription.targetCents,
+    countryCurrency(res.subscription.country),
+  )
   await replySafe(
     session,
     ctx,
-    `✅ 已${res.created ? '订阅' : '更新订阅'}《${res.subscription.gameName}》（AppID ${res.subscription.appid}）\n触发条件：${modeText}\n后续降价将自动推送至本会话。`,
+    `✅ 已${res.created ? '订阅' : '更新订阅'}《${res.subscription.gameName}》（AppID ${res.subscription.appid} · ${res.subscription.country}）\n触发条件：${modeText}\n后续降价将自动推送至本会话。`,
   )
 }
 
@@ -315,7 +350,7 @@ export default definePlugin<Config>({
       service: 'gamewatch',
       method: 'querySteamPrice',
       description:
-        '查询 Steam 游戏现价、折扣与历史最低价（配置 ITAD Key 时含精确史低，否则含本地追踪最低价）。输入关键词或数字 AppID，返回匹配游戏的价格详情、商店链接与候选列表。仅只读查询。',
+        '查询 Steam 游戏现价、折扣与历史最低价（配置 ITAD Key 时含精确 Steam 史低，否则含本地追踪最低价）。输入关键词或数字 AppID，返回匹配游戏的价格详情、商店链接与候选列表。仅只读查询。',
       permission: 'member',
       sideEffect: 'none',
       version: 1,
@@ -428,7 +463,7 @@ export default definePlugin<Config>({
       service: 'gamewatch',
       method: 'manageServerSubscription',
       description:
-        '管理当前会话的游戏服务器监控订阅（新增/更新、退订或列出）。action=add 需提供 alias 和公网 address，可选 type 与 events（status/join/empty）；action=remove 需提供 alias；自动校验防 SSRF。',
+        '管理当前会话的游戏服务器监控订阅（新增/更新、退订或列出）。action=add 需提供无空白的 alias 和公网 address，可选 type 与 events（status/join/empty）；action=remove 需提供 alias；自动校验防 SSRF。',
       permission: 'member',
       sideEffect: 'workspace_write',
       version: 1,
@@ -445,9 +480,10 @@ export default definePlugin<Config>({
           },
           alias: {
             type: 'string',
-            description: '服务器友好别名（add/remove 时必填，1-32 字符）。',
+            description: '服务器友好别名（add/remove 时必填，1-32 非空白字符）。',
             minLength: 1,
             maxLength: 32,
+            pattern: '^\\S{1,32}$',
           },
           address: {
             type: 'string',
@@ -641,7 +677,7 @@ export default definePlugin<Config>({
       aliases: ['服', 'mc'],
       description: '查询游戏服实时状态',
       usage: '/srv <别名|地址> [bedrock|steam|http|probe]',
-      async handler({ session, ctx, command, args }) {
+      async handler({ session, ctx, args }) {
         if (args.length === 0) {
           await replySafe(session, ctx, buildServerHelpMessage(ctx.config))
           return
@@ -659,8 +695,6 @@ export default definePlugin<Config>({
             return
           }
           explicitType = parsed
-        } else if (command.toLowerCase() === 'mc' && !/^https?:\/\//i.test(target)) {
-          explicitType = undefined // 仍优先查已订阅别名，未命中则默认 mc_java
         }
 
         const svc = createGameWatchService(ctx)
@@ -765,7 +799,6 @@ export default definePlugin<Config>({
   },
 
   buttons: {
-    gw_pick: handleSteamPickButton,
     gw_pick0: handleSteamPickButton,
     gw_pick1: handleSteamPickButton,
     gw_pick2: handleSteamPickButton,
@@ -791,36 +824,35 @@ export default definePlugin<Config>({
 
         if (!steamDue && !serverDue && !cleanupDue) return
 
-        const updates: Array<readonly [MetaKey, number]> = []
+        // 每次分钟调度至多执行一个阶段，先持久化游标再执行重活，
+        // 避免 Workers 免费版 50 子请求超限及中途异常触发 1 分钟无限崩溃循环
+        const budget = new SubrequestBudget(MAX_SUBREQUESTS_PER_TICK, MAX_PROACTIVE_SENDS_PER_TICK, 2)
 
         if (steamDue) {
+          await setMetaNumbers(ctx.db, [['last_steam_poll_at', scheduledAt]])
           try {
-            await pollSteamSubscriptions(ctx, scheduledAt)
+            await pollSteamSubscriptions(ctx, scheduledAt, budget)
           } catch (err) {
             ctx.logger.error('Steam 订阅轮询异常', { error: err instanceof Error ? err.message : String(err) })
           }
-          updates.push(['last_steam_poll_at', scheduledAt])
-        }
-
-        if (serverDue) {
+        } else if (serverDue) {
+          await setMetaNumbers(ctx.db, [['last_server_poll_at', scheduledAt]])
           try {
-            await pollServerSubscriptions(ctx, scheduledAt)
+            await pollServerSubscriptions(ctx, scheduledAt, budget)
           } catch (err) {
             ctx.logger.error('游戏服监控轮询异常', { error: err instanceof Error ? err.message : String(err) })
           }
-          updates.push(['last_server_poll_at', scheduledAt])
-        }
-
-        if (cleanupDue) {
+        } else if (cleanupDue) {
+          await setMetaNumbers(ctx.db, [['last_cleanup_at', scheduledAt]])
           try {
             await purgeExpiredSessions(ctx.db, scheduledAt)
+            await purgeExpiredIdemKeys(ctx.db, scheduledAt)
           } catch (err) {
-            ctx.logger.warn('清理过期搜索会话失败', { error: err instanceof Error ? err.message : String(err) })
+            ctx.logger.warn('清理过期搜索会话与幂等记录失败', {
+              error: err instanceof Error ? err.message : String(err),
+            })
           }
-          updates.push(['last_cleanup_at', scheduledAt])
         }
-
-        await setMetaNumbers(ctx.db, updates)
       },
     },
   },

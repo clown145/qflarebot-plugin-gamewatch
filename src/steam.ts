@@ -1,15 +1,16 @@
 import type { PluginContext } from '@qqbot/sdk'
 import {
+  applySteamSubUpdates,
   getSteamGameCache,
   getSteamGamesCacheBatch,
   listActiveSteamSubs,
-  recordSteamNotifyFailure,
-  recordSteamNotifySuccess,
   upsertSteamGames,
+  type SteamSubBatchUpdate,
 } from './store.js'
 import {
   clampInt,
   countryCurrency,
+  createAbortError,
   DEFAULT_CONFIG,
   fetchWithTimeout,
   formatDateUtc8,
@@ -18,6 +19,8 @@ import {
   MAX_PUSH_FAILURES,
   MAX_STEAM_POLL_GAMES,
   steamStoreUrl,
+  SubrequestBudget,
+  throwIfAborted,
   type Config,
   type HistLowStatus,
   type SteamCountry,
@@ -30,7 +33,8 @@ import {
 const STEAM_STORE_SEARCH_URL = 'https://store.steampowered.com/api/storesearch/'
 const STEAM_APP_DETAILS_URL = 'https://store.steampowered.com/api/appdetails'
 const ITAD_LOOKUP_URL = 'https://api.isthereanydeal.com/lookup/id/shop/61/v1'
-const ITAD_OVERVIEW_URL = 'https://api.isthereanydeal.com/games/overview/v2'
+const ITAD_STORELOW_URL = 'https://api.isthereanydeal.com/games/storelow/v2'
+const STEAM_SHOP_ID = 61
 
 interface RawStoreSearchItem {
   id?: unknown
@@ -79,14 +83,11 @@ export interface SteamBatchPriceEntry {
   isEmptyData: boolean
 }
 
-export interface ItadOverviewEntry {
+export interface ItadStoreLowEntry {
   itadId: string
-  currentCents: number | null
-  regularCents: number | null
-  currentCut: number | null
-  currency: string | null
-  histLowCents: number | null
+  histLowCents: number
   histLowAt: number | null
+  currency: string
 }
 
 function asInt(value: unknown): number | null {
@@ -94,15 +95,20 @@ function asInt(value: unknown): number | null {
   return null
 }
 
+/**
+ * 解析 ITAD 价格为与 Steam `appdetails` 一致的「100× 主货币单位」整数：
+ * 优先取 `Math.round(amount * 100)`，确保 JPY 等零小数货币（如 ¥9,020 -> 902000）
+ * 与 Steam 官服返回单位完全一致；仅在 `amount` 缺失时回退 `amountInt`。
+ */
 function parseItadPriceCents(obj: unknown): { cents: number | null; currency: string | null } {
   if (!obj || typeof obj !== 'object') return { cents: null, currency: null }
-  const rec = obj as { amountInt?: unknown; amount?: unknown; currency?: unknown }
+  const rec = obj as { amount?: unknown; amountInt?: unknown; currency?: unknown }
   const currency = typeof rec.currency === 'string' && rec.currency.trim() ? rec.currency.trim().toUpperCase() : null
-  if (typeof rec.amountInt === 'number' && Number.isFinite(rec.amountInt)) {
-    return { cents: Math.round(rec.amountInt), currency }
-  }
   if (typeof rec.amount === 'number' && Number.isFinite(rec.amount)) {
     return { cents: Math.round(rec.amount * 100), currency }
+  }
+  if (typeof rec.amountInt === 'number' && Number.isFinite(rec.amountInt)) {
+    return { cents: Math.round(rec.amountInt), currency }
   }
   return { cents: null, currency }
 }
@@ -116,6 +122,10 @@ function parseTimestampMs(value: unknown): number | null {
     return Number.isFinite(parsed) && parsed > 0 ? parsed : null
   }
   return null
+}
+
+async function cancelBody(res: Response): Promise<void> {
+  await res.body?.cancel().catch(() => {})
 }
 
 export function computeHistLowStatus(params: {
@@ -139,10 +149,12 @@ export async function searchSteamStore(
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<{ hits: SteamSearchHit[]; error?: string }> {
+  throwIfAborted(signal)
   const url = `${STEAM_STORE_SEARCH_URL}?term=${encodeURIComponent(term)}&l=schinese&cc=${encodeURIComponent(country)}`
   try {
     const res = await fetchWithTimeout(url, { method: 'GET', headers: { accept: 'application/json' } }, timeoutMs, signal)
     if (!res.ok) {
+      await cancelBody(res)
       return { hits: [], error: `Steam 搜索接口返回 HTTP ${res.status}` }
     }
     const json = (await res.json()) as { items?: RawStoreSearchItem[] }
@@ -176,6 +188,7 @@ export async function searchSteamStore(
     }
     return { hits }
   } catch (err) {
+    if (signal?.aborted) throw createAbortError(signal.reason)
     return { hits: [], error: err instanceof Error ? err.message : String(err) }
   }
 }
@@ -186,10 +199,12 @@ export async function fetchSteamSingleApp(
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<{ detail: SteamLiveAppDetail | null; error?: string }> {
+  throwIfAborted(signal)
   const url = `${STEAM_APP_DETAILS_URL}?appids=${appid}&cc=${encodeURIComponent(country)}&l=schinese`
   try {
     const res = await fetchWithTimeout(url, { method: 'GET', headers: { accept: 'application/json' } }, timeoutMs, signal)
     if (!res.ok) {
+      await cancelBody(res)
       return { detail: null, error: `Steam 详情接口返回 HTTP ${res.status}` }
     }
     const json = (await res.json()) as Record<string, RawAppDetailsEntry>
@@ -232,6 +247,7 @@ export async function fetchSteamSingleApp(
       },
     }
   } catch (err) {
+    if (signal?.aborted) throw createAbortError(signal.reason)
     return { detail: null, error: err instanceof Error ? err.message : String(err) }
   }
 }
@@ -245,12 +261,14 @@ export async function fetchSteamBatchPrices(
 ): Promise<{ prices: Map<number, SteamBatchPriceEntry>; error?: string }> {
   const prices = new Map<number, SteamBatchPriceEntry>()
   if (appids.length === 0) return { prices }
+  throwIfAborted(signal)
 
   const url = `${STEAM_APP_DETAILS_URL}?appids=${appids.join(',')}&cc=${encodeURIComponent(country)}&l=schinese&filters=price_overview`
   const defaultCur = countryCurrency(country)
   try {
     const res = await fetchWithTimeout(url, { method: 'GET', headers: { accept: 'application/json' } }, timeoutMs, signal)
     if (!res.ok) {
+      await cancelBody(res)
       return { prices, error: `Steam 批量价格接口返回 HTTP ${res.status}` }
     }
     const json = (await res.json()) as Record<string, RawAppDetailsEntry>
@@ -291,6 +309,7 @@ export async function fetchSteamBatchPrices(
     }
     return { prices }
   } catch (err) {
+    if (signal?.aborted) throw createAbortError(signal.reason)
     return { prices, error: err instanceof Error ? err.message : String(err) }
   }
 }
@@ -302,6 +321,7 @@ export async function lookupItadIds(
 ): Promise<{ ids: Map<number, string>; error?: string }> {
   const ids = new Map<number, string>()
   if (appids.length === 0) return { ids }
+  throwIfAborted(signal)
 
   const payload = appids.map((id) => `app/${id}`)
   try {
@@ -316,6 +336,7 @@ export async function lookupItadIds(
       signal,
     )
     if (!res.ok) {
+      await cancelBody(res)
       return { ids, error: `ITAD ID 映射接口返回 HTTP ${res.status}` }
     }
     const json = (await res.json()) as Record<string, unknown>
@@ -327,21 +348,27 @@ export async function lookupItadIds(
     }
     return { ids }
   } catch (err) {
+    if (signal?.aborted) throw createAbortError(signal.reason)
     return { ids, error: err instanceof Error ? err.message : String(err) }
   }
 }
 
-export async function fetchItadOverview(
+/**
+ * 调用 ITAD `POST /games/storelow/v2?shops=61` 获取精确的 Steam 单商店历史最低价，
+ * 过滤 `shop.id === 61` 并保留其货币代码供调用方与 Steam 币种严格比对。
+ */
+export async function fetchItadStoreLow(
   itadIds: readonly string[],
   apiKey: string,
   country: SteamCountry,
   timeoutMs: number,
   signal?: AbortSignal,
-): Promise<{ entries: Map<string, ItadOverviewEntry>; error?: string }> {
-  const entries = new Map<string, ItadOverviewEntry>()
+): Promise<{ entries: Map<string, ItadStoreLowEntry>; error?: string }> {
+  const entries = new Map<string, ItadStoreLowEntry>()
   if (itadIds.length === 0 || !apiKey.trim()) return { entries }
+  throwIfAborted(signal)
 
-  const url = `${ITAD_OVERVIEW_URL}?key=${encodeURIComponent(apiKey.trim())}&country=${encodeURIComponent(country)}&shops=61`
+  const url = `${ITAD_STORELOW_URL}?key=${encodeURIComponent(apiKey.trim())}&country=${encodeURIComponent(country)}&shops=${STEAM_SHOP_ID}`
   try {
     const res = await fetchWithTimeout(
       url,
@@ -354,42 +381,40 @@ export async function fetchItadOverview(
       signal,
     )
     if (!res.ok) {
+      await cancelBody(res)
       return { entries, error: `ITAD 史低接口返回 HTTP ${res.status}` }
     }
-    const json = (await res.json()) as {
-      prices?: Array<{
+    const json = (await res.json()) as unknown
+    const list = Array.isArray(json) ? json : []
+    for (const rawItem of list) {
+      if (!rawItem || typeof rawItem !== 'object') continue
+      const item = rawItem as {
         id?: unknown
-        current?: {
-          price?: unknown
-          regular?: unknown
-          cut?: unknown
-        } | null
-        lowest?: {
+        lows?: Array<{
+          shop?: { id?: unknown; name?: unknown } | null
           price?: unknown
           timestamp?: unknown
-        } | null
-      }>
-    }
-    for (const item of Array.isArray(json.prices) ? json.prices : []) {
+        }>
+      }
       const id = typeof item.id === 'string' ? item.id.trim() : ''
-      if (!id) continue
-      const cur = parseItadPriceCents(item.current?.price)
-      const reg = parseItadPriceCents(item.current?.regular)
-      const low = parseItadPriceCents(item.lowest?.price)
-      const cut = asInt(item.current?.cut)
-      const histLowAt = parseTimestampMs(item.lowest?.timestamp)
+      if (!id || !Array.isArray(item.lows)) continue
+
+      const steamLow = item.lows.find((low) => low && low.shop?.id === STEAM_SHOP_ID)
+      if (!steamLow) continue
+
+      const parsedPrice = parseItadPriceCents(steamLow.price)
+      if (parsedPrice.cents === null || parsedPrice.cents <= 0 || !parsedPrice.currency) continue
+
       entries.set(id, {
         itadId: id,
-        currentCents: cur.cents,
-        regularCents: reg.cents,
-        currentCut: cut,
-        currency: cur.currency ?? low.currency ?? reg.currency,
-        histLowCents: low.cents,
-        histLowAt,
+        histLowCents: parsedPrice.cents,
+        histLowAt: parseTimestampMs(steamLow.timestamp),
+        currency: parsedPrice.currency,
       })
     }
     return { entries }
   } catch (err) {
+    if (signal?.aborted) throw createAbortError(signal.reason)
     return { entries, error: err instanceof Error ? err.message : String(err) }
   }
 }
@@ -405,6 +430,7 @@ export async function fetchSteamPriceCard(
     now?: number
   } = {},
 ): Promise<{ card: SteamPriceCardData | null; error?: string }> {
+  throwIfAborted(options.signal)
   const country = options.country ?? ctx.config.steam_country ?? DEFAULT_CONFIG.steam_country
   const timeoutMs = clampInt(ctx.config.request_timeout_ms, DEFAULT_CONFIG.request_timeout_ms, 1500, 15000)
   const now = options.now ?? Date.now()
@@ -421,8 +447,9 @@ export async function fetchSteamPriceCard(
   const detail = liveRes.detail
   const name = detail.name || options.knownName || cached?.name || `App ${appid}`
   let itadId = cached?.itadId ?? null
-  let histLowCents = cached?.histLowCents ?? null
-  let histLowAt = cached?.histLowAt ?? null
+  const cachedCurrencyMatches = cached !== null && cached.currency.toUpperCase() === detail.currency.toUpperCase()
+  let histLowCents = cachedCurrencyMatches ? cached.histLowCents : null
+  let histLowAt = cachedCurrencyMatches ? cached.histLowAt : null
   let itadError: string | undefined
 
   if (itadConfigured && !detail.isFree) {
@@ -436,26 +463,39 @@ export async function fetchSteamPriceCard(
       }
     }
     if (itadId) {
-      const overview = await fetchItadOverview([itadId], itadKey, country, timeoutMs, options.signal)
-      if (overview.error) {
-        itadError = overview.error
-        ctx.logger.warn('ITAD 史低查询失败，降级显示 Steam 现价', { appid, itadId, error: overview.error })
+      const storeLow = await fetchItadStoreLow([itadId], itadKey, country, timeoutMs, options.signal)
+      if (storeLow.error) {
+        itadError = storeLow.error
+        ctx.logger.warn('ITAD 史低查询失败，降级显示 Steam 现价', { appid, itadId, error: storeLow.error })
       } else {
-        const hit = overview.entries.get(itadId)
-        if (hit && hit.histLowCents !== null) {
-          histLowCents = hit.histLowCents
-          histLowAt = hit.histLowAt
+        const hit = storeLow.entries.get(itadId)
+        if (hit) {
+          if (hit.currency.toUpperCase() === detail.currency.toUpperCase()) {
+            histLowCents = hit.histLowCents
+            histLowAt = hit.histLowAt
+          } else {
+            ctx.logger.warn('ITAD 返回币种与 Steam 不一致，已忽略史低并回退本地追踪价', {
+              appid,
+              expected: detail.currency,
+              actual: hit.currency,
+            })
+            histLowCents = null
+            histLowAt = null
+          }
         }
       }
     }
   }
 
+  const prevSeenLow = cachedCurrencyMatches ? cached.seenLowCents : null
   const nextSeenLow =
     detail.priceCents !== null && detail.priceCents > 0
-      ? cached?.seenLowCents !== null && cached?.seenLowCents !== undefined
-        ? Math.min(cached.seenLowCents, detail.priceCents)
+      ? prevSeenLow !== null
+        ? Math.min(prevSeenLow, detail.priceCents)
         : detail.priceCents
-      : (cached?.seenLowCents ?? null)
+      : prevSeenLow
+
+  throwIfAborted(options.signal)
 
   const record: SteamGameRecord = {
     cacheKey: makeSteamCacheKey(country, appid),
@@ -505,6 +545,8 @@ export async function fetchSteamPriceCard(
 export interface SteamTriggerDecision {
   trigger: boolean
   reason?: string
+  /** 促销结束 / 条件不再满足时设为 true，以便清空 last_notified_cents 开启下一轮促销检测 */
+  resetPrice: boolean
 }
 
 export function evaluateSteamSubscriptionTrigger(params: {
@@ -516,9 +558,8 @@ export function evaluateSteamSubscriptionTrigger(params: {
 }): SteamTriggerDecision {
   const { sub, game, prevSeenLowCents, cooldownMs, now } = params
   const currentPrice = game.priceCents
-  if (currentPrice === null) return { trigger: false }
-  // 排除常态免费游戏，保留 100% 限免促销
-  if (currentPrice === 0 && game.discountPct < 100) return { trigger: false }
+  if (currentPrice === null) return { trigger: false, resetPrice: false }
+  if (currentPrice === 0 && game.discountPct < 100) return { trigger: false, resetPrice: false }
 
   let matchedReason: string | null = null
   if (sub.mode === 'any_sale') {
@@ -543,26 +584,28 @@ export function evaluateSteamSubscriptionTrigger(params: {
     }
   }
 
-  if (!matchedReason) return { trigger: false }
+  // 条件不再满足（如促销结束恢复原价）：若曾提醒过，则复位 last_notified_cents 等待下一轮新促销
+  if (!matchedReason) {
+    return { trigger: false, resetPrice: sub.lastNotifiedCents !== null }
+  }
 
   const lastPrice = sub.lastNotifiedCents
   const lastAt = sub.lastNotifiedAt
   const cooldownElapsed = lastAt === null || now - lastAt >= cooldownMs
 
+  // 首次触发或进入新一轮促销周期：冷却外立即提醒；冷却内屏蔽短暂接口抖动导致的重复推送
   if (lastPrice === null) {
-    return { trigger: true, reason: matchedReason }
+    return cooldownElapsed ? { trigger: true, reason: matchedReason, resetPrice: false } : { trigger: false, resetPrice: false }
   }
+  // 本轮促销期间继续降价：无视冷却立即提醒
   if (currentPrice < lastPrice) {
-    // 价格进一步下降，无视冷却立即提醒
-    return { trigger: true, reason: `${matchedReason}（较上次提醒再降）` }
+    return { trigger: true, reason: `${matchedReason}（较上次提醒再降）`, resetPrice: false }
   }
-  if (currentPrice === lastPrice) {
-    return cooldownElapsed ? { trigger: true, reason: matchedReason } : { trigger: false }
-  }
-  // 价格比上次提醒时更高：冷却期内不打扰，冷却后若仍满足条件（新一轮促销）允许提醒
-  return cooldownElapsed ? { trigger: true, reason: matchedReason } : { trigger: false }
+  // 本轮促销价格不变或反弹：不再每 24h 重复刷屏，等待继续降价或促销结束后下一轮再提醒
+  return { trigger: false, resetPrice: false }
 }
 
+/** 主动推送文案避免裸露未加白名单的 https:// 外链，防止被 QQ 开放平台拦截 */
 export function formatSteamAlertMessage(sub: SteamSubscription, game: SteamGameRecord, reason: string): string {
   const curText = formatPriceCents(game.priceCents, game.currency)
   const origText =
@@ -583,7 +626,7 @@ export function formatSteamAlertMessage(sub: SteamSubscription, game: SteamGameR
     `触发条件：${reason}`,
     `当前价格：${curText}${origText}`,
     ...(lowLine ? [lowLine] : []),
-    `商店链接：${steamStoreUrl(sub.appid)}`,
+    `Steam AppID：${sub.appid}（发送 /steam ${sub.appid} 查看商店链接与详情）`,
   ]
   return lines.join('\n')
 }
@@ -592,16 +635,19 @@ export interface SteamPollSummary {
   polledGames: number
   notified: number
   paused: number
+  deferred: number
 }
 
-/** 定时任务：按 (country, appid) 去重批量轮询 Steam 订阅价格并按防刷屏规则主动推送 */
+/** 定时任务：按 (country, appid) 去重批量轮询 Steam 订阅价格，受子请求软预算与推送上限保护 */
 export async function pollSteamSubscriptions(
   ctx: Pick<PluginContext<Config>, 'config' | 'db' | 'api' | 'logger'>,
   now = Date.now(),
+  budget = new SubrequestBudget(),
 ): Promise<SteamPollSummary> {
+  if (!budget.spend(1)) return { polledGames: 0, notified: 0, paused: 0, deferred: 0 }
   const activeSubs = await listActiveSteamSubs(ctx.db)
   if (activeSubs.length === 0) {
-    return { polledGames: 0, notified: 0, paused: 0 }
+    return { polledGames: 0, notified: 0, paused: 0, deferred: 0 }
   }
 
   // 按 (country, appid) 去重收集
@@ -614,14 +660,13 @@ export async function pollSteamSubscriptions(
   }
 
   const allCacheKeys = [...uniqueMap.keys()]
+  budget.spend(Math.ceil(allCacheKeys.length / 80))
   const cachedMap = await getSteamGamesCacheBatch(ctx.db, allCacheKeys)
 
-  // 若去重后超过单次上限（50），优先轮询最久未更新的条目
   const selectedKeys = allCacheKeys
     .sort((a, b) => (cachedMap.get(a)?.updatedAt ?? 0) - (cachedMap.get(b)?.updatedAt ?? 0))
     .slice(0, MAX_STEAM_POLL_GAMES)
 
-  // 按商店区域分组批量拉取
   const byCountry = new Map<SteamCountry, Array<{ cacheKey: string; appid: number; name: string }>>()
   for (const key of selectedKeys) {
     const item = uniqueMap.get(key)!
@@ -636,6 +681,10 @@ export async function pollSteamSubscriptions(
   const prevSeenLowMap = new Map<string, number | null>()
 
   for (const [country, group] of byCountry.entries()) {
+    const estimatedUpsertStmts = Math.ceil(group.length / 7)
+    if (!budget.canSpend(1 + estimatedUpsertStmts)) break
+
+    budget.spend(1)
     const appids = group.map((g) => g.appid)
     const batchRes = await fetchSteamBatchPrices(appids, country, timeoutMs)
     if (batchRes.error) {
@@ -654,7 +703,8 @@ export async function pollSteamSubscriptions(
           missingItadAppids.push(item.appid)
         }
       }
-      if (missingItadAppids.length > 0) {
+      if (missingItadAppids.length > 0 && budget.canSpend(2 + estimatedUpsertStmts)) {
+        budget.spend(1)
         const lookup = await lookupItadIds(missingItadAppids, timeoutMs)
         if (lookup.error) {
           ctx.logger.warn('Steam 轮询中 ITAD ID 映射失败，本轮跳过史低更新', { error: lookup.error })
@@ -666,13 +716,14 @@ export async function pollSteamSubscriptions(
       }
     }
 
-    let itadOverview = new Map<string, ItadOverviewEntry>()
-    if (itadKey && itadIdByApp.size > 0) {
-      const overviewRes = await fetchItadOverview([...itadIdByApp.values()], itadKey, country, timeoutMs)
-      if (overviewRes.error) {
-        ctx.logger.warn('Steam 轮询中 ITAD 史低查询失败，降级使用缓存与 Steam 现价', { error: overviewRes.error })
+    let itadStoreLow = new Map<string, ItadStoreLowEntry>()
+    if (itadKey && itadIdByApp.size > 0 && budget.canSpend(1 + estimatedUpsertStmts)) {
+      budget.spend(1)
+      const storeLowRes = await fetchItadStoreLow([...itadIdByApp.values()], itadKey, country, timeoutMs)
+      if (storeLowRes.error) {
+        ctx.logger.warn('Steam 轮询中 ITAD 史低查询失败，降级使用缓存与 Steam 现价', { error: storeLowRes.error })
       } else {
-        itadOverview = overviewRes.entries
+        itadStoreLow = storeLowRes.entries
       }
     }
 
@@ -681,13 +732,25 @@ export async function pollSteamSubscriptions(
       const live = batchRes.prices.get(item.appid)
       if (!live) continue
       const cached = cachedMap.get(item.cacheKey)
-      const prevSeenLow = cached?.seenLowCents ?? null
+      const cachedCurrencyMatches = cached !== null && cached !== undefined && cached.currency.toUpperCase() === live.currency.toUpperCase()
+      const prevSeenLow = cachedCurrencyMatches ? cached.seenLowCents : null
       prevSeenLowMap.set(item.cacheKey, prevSeenLow)
 
       const itadId = itadIdByApp.get(item.appid) ?? cached?.itadId ?? null
-      const itadHit = itadId ? itadOverview.get(itadId) : undefined
-      const histLowCents = itadHit?.histLowCents ?? cached?.histLowCents ?? null
-      const histLowAt = itadHit?.histLowAt ?? cached?.histLowAt ?? null
+      const itadHit = itadId ? itadStoreLow.get(itadId) : undefined
+      const itadCurrencyMatches =
+        itadHit !== undefined && itadHit.currency.toUpperCase() === live.currency.toUpperCase()
+
+      const histLowCents = itadCurrencyMatches
+        ? itadHit.histLowCents
+        : cachedCurrencyMatches
+          ? cached.histLowCents
+          : null
+      const histLowAt = itadCurrencyMatches
+        ? itadHit.histLowAt
+        : cachedCurrencyMatches
+          ? cached.histLowAt
+          : null
 
       const nextSeenLow =
         live.priceCents !== null && live.priceCents > 0
@@ -715,12 +778,13 @@ export async function pollSteamSubscriptions(
       updatedGames.set(item.cacheKey, record)
     }
 
-    await upsertSteamGames(ctx.db, recordsToSave)
+    const stmts = await upsertSteamGames(ctx.db, recordsToSave)
+    budget.spend(stmts)
   }
 
   const cooldownMs = clampInt(ctx.config.notify_cooldown_hours, DEFAULT_CONFIG.notify_cooldown_hours, 1, 168) * 3600_000
-  let notified = 0
-  let paused = 0
+  const resetPriceSubKeys: string[] = []
+  const toNotify: Array<{ sub: SteamSubscription; game: SteamGameRecord; reason: string }> = []
 
   for (const sub of activeSubs) {
     const cacheKey = makeSteamCacheKey(sub.country, sub.appid)
@@ -734,9 +798,35 @@ export async function pollSteamSubscriptions(
       cooldownMs,
       now,
     })
-    if (!decision.trigger || !decision.reason || game.priceCents === null) continue
+    if (decision.resetPrice) {
+      resetPriceSubKeys.push(sub.subKey)
+      continue
+    }
+    if (decision.trigger && decision.reason && game.priceCents !== null) {
+      toNotify.push({ sub, game, reason: decision.reason })
+    }
+  }
 
-    const message = formatSteamAlertMessage(sub, game, decision.reason)
+  // 先预留 1 次批量退促复位写额度（若需要）
+  if (resetPriceSubKeys.length > 0) {
+    budget.spend(Math.ceil(resetPriceSubKeys.length / 80))
+  }
+
+  const batchUpdates: SteamSubBatchUpdate[] = []
+  let notified = 0
+  let paused = 0
+  let deferred = 0
+
+  for (const item of toNotify) {
+    // 每条推送消耗 2（sendMessage 含潜在 token 刷新）+ 1（D1 状态更新）= 3 子请求
+    if (!budget.canSendMessage(3)) {
+      deferred += 1
+      continue
+    }
+    budget.recordSendMessage(3)
+
+    const { sub, game, reason } = item
+    const message = formatSteamAlertMessage(sub, game, reason)
     let ok = false
     let errorDetail: string | undefined
     try {
@@ -749,11 +839,11 @@ export async function pollSteamSubscriptions(
 
     if (ok) {
       notified += 1
-      await recordSteamNotifySuccess(ctx.db, sub.subKey, game.priceCents, now)
+      batchUpdates.push({ kind: 'notified', subKey: sub.subKey, priceCents: game.priceCents!, now })
     } else {
       const nextFail = sub.failCount + 1
       const shouldPause = nextFail >= MAX_PUSH_FAILURES
-      await recordSteamNotifyFailure(ctx.db, sub.subKey, nextFail, shouldPause)
+      batchUpdates.push({ kind: 'failed', subKey: sub.subKey, nextFailCount: nextFail, pause: shouldPause })
       if (shouldPause) {
         paused += 1
         ctx.logger.warn('Steam 订阅连续推送失败达到上限，已自动暂停', {
@@ -768,5 +858,7 @@ export async function pollSteamSubscriptions(
     }
   }
 
-  return { polledGames: updatedGames.size, notified, paused }
+  await applySteamSubUpdates(ctx.db, batchUpdates, resetPriceSubKeys)
+
+  return { polledGames: updatedGames.size, notified, paused, deferred }
 }

@@ -8,12 +8,12 @@ import {
   deleteSteamSub,
   getServerStatesBatch,
   getServerSubByAlias,
-  getServerSubByIdempotencyKey,
   getSteamGamesCacheBatch,
-  getSteamSubByIdempotencyKey,
   getSteamSubByKey,
   listServerSubsForTarget,
   listSteamSubsForTarget,
+  loadIdempotencyRecord,
+  saveIdempotencyRecord,
   upsertServerStates,
   upsertServerSub,
   upsertSteamSub,
@@ -26,10 +26,12 @@ import {
   makeSteamSubKey,
   normalizeCountry,
   normalizeEvents,
+  throwIfAborted,
   type ChatScene,
   type Config,
   type ServerEventFlag,
   type ServerProbeResult,
+  type ServerStateRecord,
   type ServerSubscription,
   type ServerType,
   type SteamCountry,
@@ -98,6 +100,7 @@ export interface GameWatchService {
     input: {
       action: 'add' | 'remove' | 'list'
       query?: string
+      country?: SteamCountry
       mode?: SteamSubMode
       targetPrice?: number
     },
@@ -136,7 +139,9 @@ export function parseAppId(raw: string): number | null {
   return Number.isSafeInteger(n) && n > 0 ? n : null
 }
 
-function assertActorScene(actor: Pick<ActorScope, 'scene' | 'targetId'>): { ok: true; scene: ChatScene; targetId: string } | { ok: false; error: string } {
+function assertActorScene(
+  actor: Pick<ActorScope, 'scene' | 'targetId'>,
+): { ok: true; scene: ChatScene; targetId: string } | { ok: false; error: string } {
   if (!isValidChatScene(actor.scene) || !actor.targetId.trim()) {
     return { ok: false, error: '当前会话不支持持久化订阅（缺少有效会话标识）' }
   }
@@ -149,6 +154,7 @@ export function createGameWatchService(ctx: PluginContext<Config>): GameWatchSer
 
   return {
     async querySteamPrice(input, signal) {
+      throwIfAborted(signal)
       const query = String(input.query ?? '').trim()
       if (!query) {
         return { ok: false, mode: 'not_found', code: 'INVALID_ARGUMENT', error: '请提供游戏名称或 Steam AppID' }
@@ -159,7 +165,12 @@ export function createGameWatchService(ctx: PluginContext<Config>): GameWatchSer
       if (directAppId !== null) {
         const res = await fetchSteamPriceCard(ctx, directAppId, { country, signal })
         if (!res.card) {
-          return { ok: false, mode: 'not_found', code: 'NOT_FOUND', error: res.error ?? '未找到对应 Steam 游戏' }
+          return {
+            ok: false,
+            mode: 'not_found',
+            code: res.error?.includes('HTTP') || res.error?.includes('超时') ? 'UPSTREAM_ERROR' : 'NOT_FOUND',
+            error: res.error ?? '未找到对应 Steam 游戏',
+          }
         }
         return { ok: true, mode: 'single', card: res.card }
       }
@@ -178,7 +189,6 @@ export function createGameWatchService(ctx: PluginContext<Config>): GameWatchSer
         if (res.card) return { ok: true, mode: 'single', card: res.card }
       }
 
-      // 优先检查是否存在精确同名命中；即便返回多候选，也附带首位完整卡片信息便于 Agent 直接作答
       const top5 = search.hits.slice(0, 5)
       const exact = top5.find((h) => h.name.toLowerCase() === query.toLowerCase())
       const primary = exact ?? top5[0]!
@@ -197,12 +207,13 @@ export function createGameWatchService(ctx: PluginContext<Config>): GameWatchSer
     },
 
     async manageSteamSubscription(input, actor, idempotencyKey, signal) {
+      throwIfAborted(signal)
       const scope = assertActorScene(actor)
       if (!scope.ok) {
         return { ok: false, action: input.action, code: 'UNSUPPORTED_SCENE', error: scope.error }
       }
       const { scene, targetId } = scope
-      const country = normalizeCountry(ctx.config.steam_country, DEFAULT_CONFIG.steam_country)
+      const country = normalizeCountry(input.country ?? ctx.config.steam_country, DEFAULT_CONFIG.steam_country)
 
       if (input.action === 'list') {
         const subs = await listSteamSubsForTarget(ctx.db, scene, targetId)
@@ -225,55 +236,70 @@ export function createGameWatchService(ctx: PluginContext<Config>): GameWatchSer
         }
       }
 
+      // 按 (scene, targetId, scopedKey) 隔离幂等键，同时覆盖 add 与 remove，且永不被后续更新覆盖
+      const cleanIdem = idempotencyKey?.trim() ? `steam:${input.action}:${idempotencyKey.trim()}` : null
+      if (cleanIdem) {
+        const hit = await loadIdempotencyRecord<SteamSubscribeOutput>(ctx.db, scene, targetId, cleanIdem)
+        if (hit && hit.action === input.action) {
+          return {
+            ...hit.result,
+            deduplicated: true,
+            ...(input.action === 'add' ? { created: false } : {}),
+          }
+        }
+      }
+
       if (input.action === 'remove') {
         const query = String(input.query ?? '').trim()
         if (!query) {
           return { ok: false, action: 'remove', code: 'INVALID_ARGUMENT', error: '退订时请提供 AppID 或游戏名' }
         }
         const appid = parseAppId(query)
+        let out: SteamSubscribeOutput
         if (appid !== null) {
-          const removed = await deleteSteamSub(ctx.db, makeSteamSubKey(scene, targetId, appid))
-          if (!removed) {
+          const existingSub = await getSteamSubByKey(ctx.db, makeSteamSubKey(scene, targetId, appid))
+          if (!existingSub) {
             return { ok: false, action: 'remove', code: 'NOT_FOUND', error: `当前会话未订阅 AppID ${appid}` }
           }
-          return { ok: true, action: 'remove', removed: true }
-        }
-        const subs = await listSteamSubsForTarget(ctx.db, scene, targetId)
-        const lower = query.toLowerCase()
-        const exact = subs.find((s) => s.gameName.toLowerCase() === lower)
-        const matched = exact ? [exact] : subs.filter((s) => s.gameName.toLowerCase().includes(lower))
-        if (matched.length === 0) {
-          return { ok: false, action: 'remove', code: 'NOT_FOUND', error: `未找到名称包含「${query}」的订阅` }
-        }
-        if (matched.length > 1) {
-          const hints = matched.map((m) => `${m.gameName}(${m.appid})`).join('、')
-          return {
-            ok: false,
-            action: 'remove',
-            code: 'AMBIGUOUS',
-            error: `匹配到多个订阅，请改用具体 AppID 退订：${hints}`,
+          throwIfAborted(signal)
+          await deleteSteamSub(ctx.db, existingSub.subKey)
+          out = { ok: true, action: 'remove', removed: true, deduplicated: false, subscription: existingSub }
+        } else {
+          const subs = await listSteamSubsForTarget(ctx.db, scene, targetId)
+          const lower = query.toLowerCase()
+          const exact = subs.find((s) => s.gameName.toLowerCase() === lower)
+          const matched = exact ? [exact] : subs.filter((s) => s.gameName.toLowerCase().includes(lower))
+          if (matched.length === 0) {
+            return { ok: false, action: 'remove', code: 'NOT_FOUND', error: `未找到名称包含「${query}」的订阅` }
           }
+          if (matched.length > 1) {
+            const hints = matched.map((m) => `${m.gameName}(${m.appid})`).join('、')
+            return {
+              ok: false,
+              action: 'remove',
+              code: 'AMBIGUOUS',
+              error: `匹配到多个订阅，请改用具体 AppID 退订：${hints}`,
+            }
+          }
+          const targetSub = matched[0]!
+          throwIfAborted(signal)
+          await deleteSteamSub(ctx.db, targetSub.subKey)
+          out = { ok: true, action: 'remove', removed: true, deduplicated: false, subscription: targetSub }
         }
-        const targetSub = matched[0]!
-        await deleteSteamSub(ctx.db, targetSub.subKey)
-        return { ok: true, action: 'remove', removed: true, subscription: targetSub }
+
+        if (cleanIdem) {
+          await saveIdempotencyRecord(ctx.db, {
+            scene,
+            targetId,
+            idemKey: cleanIdem,
+            action: 'remove',
+            result: out,
+          })
+        }
+        return out
       }
 
       // action === 'add'
-      const cleanIdem = idempotencyKey?.trim() || null
-      if (cleanIdem) {
-        const existingByIdem = await getSteamSubByIdempotencyKey(ctx.db, cleanIdem)
-        if (existingByIdem && existingByIdem.scene === scene && existingByIdem.targetId === targetId) {
-          return {
-            ok: true,
-            action: 'add',
-            created: false,
-            deduplicated: true,
-            subscription: existingByIdem,
-          }
-        }
-      }
-
       const query = String(input.query ?? '').trim()
       if (!query) {
         return { ok: false, action: 'add', code: 'INVALID_ARGUMENT', error: '订阅时请提供游戏名称或 Steam AppID' }
@@ -298,8 +324,7 @@ export function createGameWatchService(ctx: PluginContext<Config>): GameWatchSer
         if (search.error) {
           return { ok: false, action: 'add', code: 'UPSTREAM_ERROR', error: search.error }
         }
-        const best =
-          search.hits.find((h) => h.name.toLowerCase() === query.toLowerCase()) ?? search.hits[0]
+        const best = search.hits.find((h) => h.name.toLowerCase() === query.toLowerCase()) ?? search.hits[0]
         if (!best) {
           return { ok: false, action: 'add', code: 'NOT_FOUND', error: `未找到与「${query}」相关的 Steam 游戏` }
         }
@@ -309,7 +334,12 @@ export function createGameWatchService(ctx: PluginContext<Config>): GameWatchSer
 
       const cardRes = await fetchSteamPriceCard(ctx, appid, { country, knownName, signal })
       if (!cardRes.card) {
-        return { ok: false, action: 'add', code: 'NOT_FOUND', error: cardRes.error ?? `未找到 AppID ${appid}` }
+        return {
+          ok: false,
+          action: 'add',
+          code: cardRes.error?.includes('HTTP') || cardRes.error?.includes('超时') ? 'UPSTREAM_ERROR' : 'NOT_FOUND',
+          error: cardRes.error ?? `未找到 AppID ${appid}`,
+        }
       }
       if (cardRes.card.isFree) {
         return {
@@ -319,6 +349,8 @@ export function createGameWatchService(ctx: PluginContext<Config>): GameWatchSer
           error: `《${cardRes.card.name}》是免费游戏，无需订阅降价提醒`,
         }
       }
+
+      throwIfAborted(signal)
 
       const subKey = makeSteamSubKey(scene, targetId, appid)
       const existing = await getSteamSubByKey(ctx.db, subKey)
@@ -334,66 +366,65 @@ export function createGameWatchService(ctx: PluginContext<Config>): GameWatchSer
         }
       }
 
-      try {
-        const subscription = await upsertSteamSub(ctx.db, {
+      throwIfAborted(signal)
+
+      const subscription = await upsertSteamSub(ctx.db, {
+        scene,
+        targetId,
+        appid,
+        country,
+        gameName: cardRes.card.name,
+        mode,
+        targetCents,
+        createdBy: actor.userId,
+        idempotencyKey: cleanIdem,
+      })
+
+      const out: SteamSubscribeOutput = {
+        ok: true,
+        action: 'add',
+        created: !existing,
+        deduplicated: false,
+        subscription,
+      }
+      if (cleanIdem) {
+        await saveIdempotencyRecord(ctx.db, {
           scene,
           targetId,
-          appid,
-          country,
-          gameName: cardRes.card.name,
-          mode,
-          targetCents,
-          createdBy: actor.userId,
-          idempotencyKey: cleanIdem,
+          idemKey: cleanIdem,
+          action: 'add',
+          result: out,
         })
-        return {
-          ok: true,
-          action: 'add',
-          created: !existing,
-          deduplicated: false,
-          subscription,
-        }
-      } catch (err) {
-        if (cleanIdem) {
-          const raced = await getSteamSubByIdempotencyKey(ctx.db, cleanIdem)
-          if (raced && raced.scene === scene && raced.targetId === targetId) {
-            return { ok: true, action: 'add', created: false, deduplicated: true, subscription: raced }
-          }
-        }
-        return {
-          ok: false,
-          action: 'add',
-          code: 'STORE_ERROR',
-          error: err instanceof Error ? err.message : String(err),
-        }
       }
+      return out
     },
 
     async queryServerStatus(input, actor, signal) {
+      throwIfAborted(signal)
       const target = String(input.target ?? '').trim()
       if (!target) {
         return { ok: false, code: 'INVALID_ARGUMENT', error: '请提供服务器别名或公网地址' }
       }
 
-      // 先尝试按当前会话已订阅的别名匹配
       if (!input.type && isValidChatScene(actor.scene) && actor.targetId) {
         const sub = await getServerSubByAlias(ctx.db, actor.scene, actor.targetId, target)
         if (sub) {
-          const probed = await probeGameServer(ctx, sub.serverType, sub.address, signal)
-          if (!probed.ok) return { ok: false, alias: sub.alias, code: 'INVALID_ADDRESS', error: probed.error }
+          const probed = await probeGameServer(ctx, sub.serverType, sub.address, { signal })
+          if (!probed.ok) return { ok: false, alias: sub.alias, code: probed.code, error: probed.error }
           return { ok: true, alias: sub.alias, result: probed.result }
         }
       }
 
       const serverType = input.type ?? inferDefaultServerType(target)
-      const probed = await probeGameServer(ctx, serverType, target, signal)
+      const probed = await probeGameServer(ctx, serverType, target, { signal })
       if (!probed.ok) {
-        return { ok: false, code: 'SSRF_OR_INVALID_ADDRESS', error: probed.error }
+        return { ok: false, code: probed.code, error: probed.error }
       }
       return { ok: true, result: probed.result }
     },
 
     async manageServerSubscription(input, actor, idempotencyKey, signal) {
+      throwIfAborted(signal)
       const scope = assertActorScene(actor)
       if (!scope.ok) {
         return { ok: false, action: input.action, code: 'UNSUPPORTED_SCENE', error: scope.error }
@@ -421,37 +452,59 @@ export function createGameWatchService(ctx: PluginContext<Config>): GameWatchSer
         }
       }
 
+      const cleanIdem = idempotencyKey?.trim() ? `server:${input.action}:${idempotencyKey.trim()}` : null
+      if (cleanIdem) {
+        const hit = await loadIdempotencyRecord<ServerSubscribeOutput>(ctx.db, scene, targetId, cleanIdem)
+        if (hit && hit.action === input.action) {
+          return {
+            ...hit.result,
+            deduplicated: true,
+            ...(input.action === 'add' ? { created: false } : {}),
+          }
+        }
+      }
+
       if (input.action === 'remove') {
         const alias = String(input.alias ?? '').trim()
         if (!alias) {
           return { ok: false, action: 'remove', code: 'INVALID_ARGUMENT', error: '退订时请提供服务器别名' }
         }
-        const removed = await deleteServerSub(ctx.db, scene, targetId, alias)
-        if (!removed) {
+        const existingSub = await getServerSubByAlias(ctx.db, scene, targetId, alias)
+        if (!existingSub) {
           return { ok: false, action: 'remove', code: 'NOT_FOUND', error: `当前会话未找到名为「${alias}」的游戏服订阅` }
         }
-        return { ok: true, action: 'remove', removed: true }
+        throwIfAborted(signal)
+        await deleteServerSub(ctx.db, scene, targetId, alias)
+        const out: ServerSubscribeOutput = {
+          ok: true,
+          action: 'remove',
+          removed: true,
+          deduplicated: false,
+          subscription: existingSub,
+        }
+        if (cleanIdem) {
+          await saveIdempotencyRecord(ctx.db, {
+            scene,
+            targetId,
+            idemKey: cleanIdem,
+            action: 'remove',
+            result: out,
+          })
+        }
+        return out
       }
 
       // action === 'add'
-      const cleanIdem = idempotencyKey?.trim() || null
-      if (cleanIdem) {
-        const existingByIdem = await getServerSubByIdempotencyKey(ctx.db, cleanIdem)
-        if (existingByIdem && existingByIdem.scene === scene && existingByIdem.targetId === targetId) {
-          return {
-            ok: true,
-            action: 'add',
-            created: false,
-            deduplicated: true,
-            subscription: existingByIdem,
-          }
-        }
-      }
-
       const alias = String(input.alias ?? '').trim()
       const rawAddress = String(input.address ?? '').trim()
-      if (!alias || alias.length > 32 || /[\r\n\t]/.test(alias)) {
-        return { ok: false, action: 'add', code: 'INVALID_ARGUMENT', error: '服务器别名需为 1–32 个有效字符' }
+      // 禁止别名包含任何空白字符，确保与 `/srv <别名>` 命令行切词规则一致
+      if (!alias || alias.length > 32 || /\s/.test(alias)) {
+        return {
+          ok: false,
+          action: 'add',
+          code: 'INVALID_ARGUMENT',
+          error: '服务器别名需为 1–32 个非空白字符（不能包含空格或换行）',
+        }
       }
       if (!rawAddress) {
         return { ok: false, action: 'add', code: 'INVALID_ARGUMENT', error: '订阅游戏服时必须提供公网服务器地址' }
@@ -485,67 +538,104 @@ export function createGameWatchService(ctx: PluginContext<Config>): GameWatchSer
         }
       }
 
-      // 执行一次即时探测建立初始状态基线
-      const now = Date.now()
-      const probeRes = await probeGameServer(ctx, serverType, addrCheck.normalized, signal)
-      if (!probeRes.ok) {
-        return { ok: false, action: 'add', code: 'SSRF_OR_INVALID_ADDRESS', error: probeRes.error }
-      }
-      const initial = probeRes.result
       const probeKey = makeProbeKey(serverType, addrCheck.normalized)
+      const existingState = (await getServerStatesBatch(ctx.db, [probeKey])).get(probeKey)
 
-      await upsertServerStates(ctx.db, [
-        {
+      // 执行一次即时探测建立初始状态基线（若调用方超时/取消则直接抛错，绝不落库）
+      const probeRes = await probeGameServer(ctx, serverType, addrCheck.normalized, { signal })
+      throwIfAborted(signal)
+      if (!probeRes.ok) {
+        return { ok: false, action: 'add', code: probeRes.code, error: probeRes.error }
+      }
+
+      const now = Date.now()
+      const initial = probeRes.result
+
+      // 保护已有的跨群共享防抖状态：若某服已被其他群监控且处于在线态，新群单次初始探测失败
+      // 只递增 failStreak（未达 2 次仍保持 online=true），绝不直接覆写为 online=false/failStreak=2
+      let nextState: ServerStateRecord
+      if (initial.online) {
+        nextState = {
           probeKey,
           serverType,
           address: addrCheck.normalized,
-          online: initial.online,
-          failStreak: initial.online ? 0 : 2,
-          playersOnline: initial.online ? initial.playersOnline : 0,
+          online: true,
+          failStreak: 0,
+          playersOnline: initial.playersOnline,
           playersMax: initial.playersMax,
           version: initial.version,
           motd: initial.motd,
           samplePlayers: initial.samplePlayers,
           lastCheckedAt: now,
-        },
-      ])
-
-      try {
-        const subscription = await upsertServerSub(ctx.db, {
-          scene,
-          targetId,
-          alias,
+        }
+      } else if (existingState && existingState.online) {
+        const nextFailStreak = existingState.failStreak + 1
+        const confirmedOnline = nextFailStreak < 2
+        nextState = {
+          ...existingState,
+          online: confirmedOnline,
+          failStreak: nextFailStreak,
+          playersOnline: confirmedOnline ? existingState.playersOnline : 0,
+          samplePlayers: confirmedOnline ? existingState.samplePlayers : [],
+          lastCheckedAt: now,
+        }
+      } else {
+        nextState = {
+          probeKey,
           serverType,
           address: addrCheck.normalized,
-          events: eventsRes.events,
-          lastAnnouncedOnline: initial.online,
-          lastAnnouncedOccupied: initial.online && initial.playersOnline !== null ? initial.playersOnline > 0 : initial.online ? null : false,
-          createdBy: actor.userId,
-          idempotencyKey: cleanIdem,
-          now,
-        })
-        return {
-          ok: true,
-          action: 'add',
-          created: !existing,
-          deduplicated: false,
-          subscription,
-          initialStatus: initial,
-        }
-      } catch (err) {
-        if (cleanIdem) {
-          const raced = await getServerSubByIdempotencyKey(ctx.db, cleanIdem)
-          if (raced && raced.scene === scene && raced.targetId === targetId) {
-            return { ok: true, action: 'add', created: false, deduplicated: true, subscription: raced }
-          }
-        }
-        return {
-          ok: false,
-          action: 'add',
-          code: 'STORE_ERROR',
-          error: err instanceof Error ? err.message : String(err),
+          online: false,
+          failStreak: Math.max(2, (existingState?.failStreak ?? 0) + 1),
+          playersOnline: 0,
+          playersMax: initial.playersMax ?? existingState?.playersMax ?? null,
+          version: initial.version ?? existingState?.version ?? null,
+          motd: initial.motd ?? existingState?.motd ?? null,
+          samplePlayers: [],
+          lastCheckedAt: now,
         }
       }
+
+      throwIfAborted(signal)
+      await upsertServerStates(ctx.db, [nextState])
+
+      const initOccupied = nextState.online
+        ? nextState.playersOnline !== null
+          ? nextState.playersOnline > 0
+          : null
+        : false
+
+      const subscription = await upsertServerSub(ctx.db, {
+        scene,
+        targetId,
+        alias,
+        serverType,
+        address: addrCheck.normalized,
+        events: eventsRes.events,
+        lastAnnouncedOnline: nextState.online,
+        lastAnnouncedOccupied: initOccupied,
+        createdBy: actor.userId,
+        idempotencyKey: cleanIdem,
+        now,
+      })
+
+      const out: ServerSubscribeOutput = {
+        ok: true,
+        action: 'add',
+        created: !existing,
+        deduplicated: false,
+        subscription,
+        initialStatus: initial,
+      }
+      if (cleanIdem) {
+        await saveIdempotencyRecord(ctx.db, {
+          scene,
+          targetId,
+          idemKey: cleanIdem,
+          action: 'add',
+          result: out,
+        })
+      }
+      return out
     },
   }
 }

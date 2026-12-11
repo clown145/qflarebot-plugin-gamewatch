@@ -81,9 +81,6 @@
   "events": [],
   "buttons": [
     {
-      "id": "gw_pick"
-    },
-    {
       "id": "gw_pick0"
     },
     {
@@ -188,8 +185,8 @@
       },
       "notify_cooldown_hours": {
         "type": "integer",
-        "title": "Steam 同价提醒冷却时间（小时）",
-        "description": "同一游戏维持同一折扣价时，在此冷却期内不重复推送；若价格继续下降则会立即推送。",
+        "title": "Steam 新促销提醒冷却时间（小时）",
+        "description": "同一轮折扣只推送一次（若再降价则立即提醒）；折扣结束后的冷却期内不因短暂波动重复推送。",
         "minimum": 1,
         "maximum": 168,
         "default": 24
@@ -221,7 +218,7 @@
       "name": "steam_price",
       "service": "gamewatch",
       "method": "querySteamPrice",
-      "description": "查询 Steam 游戏现价、折扣与历史最低价（配置 ITAD Key 时含精确史低，否则含本地追踪最低价）。输入关键词或数字 AppID，返回匹配游戏的价格详情、商店链接与候选列表。仅只读查询。",
+      "description": "查询 Steam 游戏现价、折扣与历史最低价（配置 ITAD Key 时含精确 Steam 史低，否则含本地追踪最低价）。输入关键词或数字 AppID，返回匹配游戏的价格详情、商店链接与候选列表。仅只读查询。",
       "permission": "member",
       "sideEffect": "none",
       "version": 1,
@@ -342,7 +339,7 @@
       "name": "server_subscribe",
       "service": "gamewatch",
       "method": "manageServerSubscription",
-      "description": "管理当前会话的游戏服务器监控订阅（新增/更新、退订或列出）。action=add 需提供 alias 和公网 address，可选 type 与 events（status/join/empty）；action=remove 需提供 alias；自动校验防 SSRF。",
+      "description": "管理当前会话的游戏服务器监控订阅（新增/更新、退订或列出）。action=add 需提供无空白的 alias 和公网 address，可选 type 与 events（status/join/empty）；action=remove 需提供 alias；自动校验防 SSRF。",
       "permission": "member",
       "sideEffect": "workspace_write",
       "version": 1,
@@ -365,9 +362,10 @@
           },
           "alias": {
             "type": "string",
-            "description": "服务器友好别名（add/remove 时必填，1-32 字符）。",
+            "description": "服务器友好别名（add/remove 时必填，1-32 非空白字符）。",
             "minLength": 1,
-            "maxLength": 32
+            "maxLength": 32,
+            "pattern": "^\\S{1,32}$"
           },
           "address": {
             "type": "string",

@@ -1,14 +1,16 @@
 import type { PluginContext } from '@qqbot/sdk'
 import { validateHostPort, validateHttpUrl, type SsrfValidationResult } from './ssrf.js'
 import {
+  applyServerSubUpdates,
   getServerStatesBatch,
   listActiveServerSubsByProbeKeys,
   listDueServerProbes,
-  updateServerSubAnnouncement,
   upsertServerStates,
+  type ServerSubAnnouncementUpdate,
 } from './store.js'
 import {
   clampInt,
+  createAbortError,
   DEFAULT_CONFIG,
   fetchWithTimeout,
   makeProbeKey,
@@ -16,6 +18,8 @@ import {
   MAX_PUSH_FAILURES,
   MAX_SERVER_POLL_PER_TICK,
   serverTypeLabel,
+  SubrequestBudget,
+  throwIfAborted,
   type Config,
   type ServerProbeResult,
   type ServerStateRecord,
@@ -47,6 +51,10 @@ export function stripMcFormatting(text: string): string {
 function asNonNegInt(value: unknown): number | null {
   if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return Math.trunc(value)
   return null
+}
+
+async function cancelBody(res: Response): Promise<void> {
+  await res.body?.cancel().catch(() => {})
 }
 
 function extractPlayerNames(list: unknown): string[] {
@@ -128,12 +136,21 @@ function baseOfflineResult(
   }
 }
 
+export interface ProbeOptions {
+  signal?: AbortSignal
+  /** 可选钩子：在发起降级/重定向等额外外部请求前申请子请求额度 */
+  canSpendExtra?: () => boolean
+}
+
 async function probeMinecraft(
   serverType: 'mc_java' | 'mc_bedrock',
   address: string,
   timeoutMs: number,
-  signal?: AbortSignal,
+  options: ProbeOptions = {},
 ): Promise<ServerProbeResult> {
+  const { signal, canSpendExtra } = options
+  throwIfAborted(signal)
+
   const encoded = encodeURIComponent(address)
   const primaryUrl = (serverType === 'mc_java' ? MCSTATUS_JAVA_URL : MCSTATUS_BEDROCK_URL) + encoded
   const fallbackUrl = (serverType === 'mc_java' ? MCSRVSTAT_JAVA_URL : MCSRVSTAT_BEDROCK_URL) + encoded
@@ -182,9 +199,16 @@ async function probeMinecraft(
         source: 'mcstatus.io',
       }
     }
+    await cancelBody(res)
     primaryError = `mcstatus.io HTTP ${res.status}`
   } catch (err) {
+    if (signal?.aborted) throw createAbortError(signal.reason)
     primaryError = err instanceof Error ? err.message : String(err)
+  }
+
+  throwIfAborted(signal)
+  if (canSpendExtra && !canSpendExtra()) {
+    return baseOfflineResult(serverType, address, { error: primaryError ?? '主探测源不可用' })
   }
 
   // 主源不可用时自动降级到 mcsrvstat.us v3
@@ -197,6 +221,7 @@ async function probeMinecraft(
       signal,
     )
     if (!res.ok) {
+      await cancelBody(res)
       return baseOfflineResult(serverType, address, {
         error: `${primaryError ?? '主探测源异常'}；备用源 mcsrvstat.us HTTP ${res.status}`,
       })
@@ -229,6 +254,7 @@ async function probeMinecraft(
       source: 'mcsrvstat.us',
     }
   } catch (err) {
+    if (signal?.aborted) throw createAbortError(signal.reason)
     const fallbackErr = err instanceof Error ? err.message : String(err)
     return baseOfflineResult(serverType, address, {
       error: `${primaryError ?? '主探测源异常'}；备用源失败：${fallbackErr}`,
@@ -240,8 +266,10 @@ async function probeSteamServer(
   address: string,
   webApiKey: string,
   timeoutMs: number,
-  signal?: AbortSignal,
+  options: ProbeOptions = {},
 ): Promise<ServerProbeResult> {
+  const { signal, canSpendExtra } = options
+  throwIfAborted(signal)
   const key = webApiKey.trim()
   const start = Date.now()
 
@@ -294,9 +322,14 @@ async function probeSteamServer(
           source: 'steam-web-api',
         }
       }
-      // API Key 失效或上游错误时降级到免费 GetServersAtAddress
-    } catch {
-      // 降级到免费接口
+      await cancelBody(res)
+    } catch (err) {
+      if (signal?.aborted) throw createAbortError(signal.reason)
+      // 非调用方取消时降级到免费公开接口
+    }
+    throwIfAborted(signal)
+    if (canSpendExtra && !canSpendExtra()) {
+      return baseOfflineResult('steam', address, { error: 'Steam Web API 探测失败' })
     }
   }
 
@@ -306,6 +339,7 @@ async function probeSteamServer(
     const res = await fetchWithTimeout(freeUrl, { method: 'GET', headers: { accept: 'application/json' } }, timeoutMs, signal)
     const latencyMs = Date.now() - start
     if (!res.ok) {
+      await cancelBody(res)
       return baseOfflineResult('steam', address, { latencyMs, error: `Steam 服务器接口返回 HTTP ${res.status}` })
     }
     const json = (await res.json()) as {
@@ -339,6 +373,7 @@ async function probeSteamServer(
       note: '配置 Steam Web API Key 后可显示实时人数与当前地图',
     }
   } catch (err) {
+    if (signal?.aborted) throw createAbortError(signal.reason)
     return baseOfflineResult('steam', address, {
       error: err instanceof Error ? err.message : String(err),
     })
@@ -423,8 +458,10 @@ function parseJsonStatusSummary(json: Record<string, unknown>): {
 async function probeHttpEndpoint(
   url: string,
   timeoutMs: number,
-  signal?: AbortSignal,
+  options: ProbeOptions = {},
 ): Promise<ServerProbeResult> {
+  const { signal, canSpendExtra } = options
+  throwIfAborted(signal)
   const start = Date.now()
   let currentUrl = url
 
@@ -443,7 +480,28 @@ async function probeHttpEndpoint(
       )
       if (res.status >= 300 && res.status < 400) {
         const location = res.headers.get('location')
-        if (!location || hop === MAX_REDIRECT_HOPS) break
+        await cancelBody(res)
+        if (!location) {
+          return baseOfflineResult('http', url, {
+            httpStatus: res.status,
+            latencyMs: Date.now() - start,
+            error: `HTTP ${res.status}（缺少重定向目标 Location）`,
+          })
+        }
+        if (hop === MAX_REDIRECT_HOPS) {
+          return baseOfflineResult('http', url, {
+            httpStatus: res.status,
+            latencyMs: Date.now() - start,
+            error: `HTTP 重定向次数过多（>${MAX_REDIRECT_HOPS} 次）`,
+          })
+        }
+        if (canSpendExtra && !canSpendExtra()) {
+          return baseOfflineResult('http', url, {
+            httpStatus: res.status,
+            latencyMs: Date.now() - start,
+            error: '子请求预算不足，已停止继续跟随重定向',
+          })
+        }
         const nextUrl = new URL(location, currentUrl).toString()
         const check = validateHttpUrl(nextUrl)
         if (!check.ok) {
@@ -464,7 +522,8 @@ async function probeHttpEndpoint(
     }
 
     const latencyMs = Date.now() - start
-    const httpOk = res.status >= 200 && res.status < 400
+    // 严格只将 2xx 视为存活，3xx 已在上方循环中跟随或判离线
+    const httpOk = res.status >= 200 && res.status < 300
     const ct = (res.headers.get('content-type') ?? '').toLowerCase()
 
     if (httpOk && ct.includes('application/json')) {
@@ -495,7 +554,7 @@ async function probeHttpEndpoint(
         // JSON 解析失败不影响 HTTP 2xx 存活判定
       }
     } else {
-      await res.body?.cancel().catch(() => {})
+      await cancelBody(res)
     }
 
     return {
@@ -516,6 +575,7 @@ async function probeHttpEndpoint(
       ...(!httpOk ? { error: `HTTP ${res.status}` } : {}),
     }
   } catch (err) {
+    if (signal?.aborted) throw createAbortError(signal.reason)
     return baseOfflineResult('http', url, {
       latencyMs: Date.now() - start,
       error: err instanceof Error ? err.message : String(err),
@@ -529,18 +589,23 @@ async function probeCustomBridge(
   probeToken: string,
   timeoutMs: number,
   signal?: AbortSignal,
-): Promise<ServerProbeResult> {
+): Promise<{ ok: true; result: ServerProbeResult } | { ok: false; code: 'CONFIG_REQUIRED' | 'SSRF_OR_INVALID_ADDRESS'; error: string }> {
+  throwIfAborted(signal)
   const cleanUrl = probeUrl.trim()
   if (!cleanUrl) {
-    return baseOfflineResult('probe', address, {
+    return {
+      ok: false,
+      code: 'CONFIG_REQUIRED',
       error: '未配置自定义 HTTP Probe 地址（请在面板插件配置中填写 custom_probe_url）',
-    })
+    }
   }
   const urlCheck = validateHttpUrl(cleanUrl)
   if (!urlCheck.ok) {
-    return baseOfflineResult('probe', address, {
+    return {
+      ok: false,
+      code: 'SSRF_OR_INVALID_ADDRESS',
       error: `自定义 Probe 地址无效：${urlCheck.reason}`,
-    })
+    }
   }
 
   const start = Date.now()
@@ -566,82 +631,97 @@ async function probeCustomBridge(
     )
     const latencyMs = Date.now() - start
     if (!res.ok) {
-      return baseOfflineResult('probe', address, {
-        httpStatus: res.status,
-        latencyMs,
-        error: `自定义 Probe 返回 HTTP ${res.status}`,
-      })
+      await cancelBody(res)
+      return {
+        ok: true,
+        result: baseOfflineResult('probe', address, {
+          httpStatus: res.status,
+          latencyMs,
+          error: `自定义 Probe 返回 HTTP ${res.status}`,
+        }),
+      }
     }
     const rawText = await readBoundedText(res, MAX_HTTP_BODY_BYTES)
     const parsed = JSON.parse(rawText) as unknown
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return baseOfflineResult('probe', address, { latencyMs, error: '自定义 Probe 返回非对象 JSON' })
+      return {
+        ok: true,
+        result: baseOfflineResult('probe', address, { latencyMs, error: '自定义 Probe 返回非对象 JSON' }),
+      }
     }
     const rec = parsed as Record<string, unknown>
     const summary = parseJsonStatusSummary(rec)
     const online = summary.onlineOverride ?? false
     const reportedLatency = asNonNegInt(rec.latencyMs ?? rec.ping)
     return {
-      serverType: 'probe',
-      address,
-      probeKey: makeProbeKey('probe', address),
-      online,
-      playersOnline: summary.playersOnline,
-      playersMax: summary.playersMax,
-      samplePlayers: summary.samplePlayers,
-      version: summary.version,
-      motd: summary.motd,
-      map: summary.map,
-      serverName: summary.serverName,
-      latencyMs: reportedLatency ?? latencyMs,
-      httpStatus: res.status,
-      source: 'custom-probe',
+      ok: true,
+      result: {
+        serverType: 'probe',
+        address,
+        probeKey: makeProbeKey('probe', address),
+        online,
+        playersOnline: summary.playersOnline,
+        playersMax: summary.playersMax,
+        samplePlayers: summary.samplePlayers,
+        version: summary.version,
+        motd: summary.motd,
+        map: summary.map,
+        serverName: summary.serverName,
+        latencyMs: reportedLatency ?? latencyMs,
+        httpStatus: res.status,
+        source: 'custom-probe',
+      },
     }
   } catch (err) {
-    return baseOfflineResult('probe', address, {
-      latencyMs: Date.now() - start,
-      error: err instanceof Error ? err.message : String(err),
-    })
+    if (signal?.aborted) throw createAbortError(signal.reason)
+    return {
+      ok: true,
+      result: baseOfflineResult('probe', address, {
+        latencyMs: Date.now() - start,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    }
   }
 }
 
-/** 统一游戏服探测入口：先校验 SSRF，再按 serverType 分派探测 */
+/** 统一游戏服探测入口：先校验 SSRF，再按 serverType 分派探测；调用方 AbortSignal 取消时立即透传抛错 */
 export async function probeGameServer(
   ctx: Pick<PluginContext<Config>, 'config'>,
   serverType: ServerType,
   rawAddress: string,
-  signal?: AbortSignal,
-): Promise<{ ok: true; result: ServerProbeResult } | { ok: false; error: string }> {
+  options: ProbeOptions = {},
+): Promise<
+  | { ok: true; result: ServerProbeResult }
+  | { ok: false; code: 'SSRF_OR_INVALID_ADDRESS' | 'CONFIG_REQUIRED'; error: string }
+> {
+  throwIfAborted(options.signal)
   const addrCheck = validateServerAddress(serverType, rawAddress)
   if (!addrCheck.ok) {
-    return { ok: false, error: addrCheck.reason }
+    return { ok: false, code: 'SSRF_OR_INVALID_ADDRESS', error: addrCheck.reason }
   }
   const address = addrCheck.normalized
   const timeoutMs = clampInt(ctx.config.request_timeout_ms, DEFAULT_CONFIG.request_timeout_ms, 1500, 15000)
 
-  let result: ServerProbeResult
   switch (serverType) {
     case 'mc_java':
     case 'mc_bedrock':
-      result = await probeMinecraft(serverType, address, timeoutMs, signal)
-      break
+      return { ok: true, result: await probeMinecraft(serverType, address, timeoutMs, options) }
     case 'steam':
-      result = await probeSteamServer(address, ctx.config.steam_web_api_key ?? '', timeoutMs, signal)
-      break
+      return {
+        ok: true,
+        result: await probeSteamServer(address, ctx.config.steam_web_api_key ?? '', timeoutMs, options),
+      }
     case 'http':
-      result = await probeHttpEndpoint(address, timeoutMs, signal)
-      break
+      return { ok: true, result: await probeHttpEndpoint(address, timeoutMs, options) }
     case 'probe':
-      result = await probeCustomBridge(
+      return probeCustomBridge(
         address,
         ctx.config.custom_probe_url ?? '',
         ctx.config.custom_probe_token ?? '',
         timeoutMs,
-        signal,
+        options.signal,
       )
-      break
   }
-  return { ok: true, result }
 }
 
 function formatPlayersBrief(result: ServerProbeResult): string {
@@ -700,26 +780,34 @@ export interface ServerPollSummary {
   probedServers: number
   alertsSent: number
   paused: number
+  deferred: number
 }
 
-/** 定时任务：去重并按最久未检优先分批探测（单次上限 15 个），含 2 次失败防抖与自动暂停 */
+/** 定时任务：去重并按最久未检优先分批探测（单次上限 8 个），含 2 次失败防抖、子请求预算控制与批量 D1 写回 */
 export async function pollServerSubscriptions(
   ctx: Pick<PluginContext<Config>, 'config' | 'db' | 'api' | 'logger'>,
   now = Date.now(),
+  budget = new SubrequestBudget(),
 ): Promise<ServerPollSummary> {
+  if (!budget.spend(1)) return { probedServers: 0, alertsSent: 0, paused: 0, deferred: 0 }
   const targets = await listDueServerProbes(ctx.db, MAX_SERVER_POLL_PER_TICK)
   if (targets.length === 0) {
-    return { probedServers: 0, alertsSent: 0, paused: 0 }
+    return { probedServers: 0, alertsSent: 0, paused: 0, deferred: 0 }
   }
 
   const probeKeys = targets.map((t) => t.probeKey)
+  budget.spend(2)
   const [prevStates, activeSubs] = await Promise.all([
     getServerStatesBatch(ctx.db, probeKeys),
     listActiveServerSubsByProbeKeys(ctx.db, probeKeys),
   ])
 
-  const probePairs = await mapWithConcurrency(targets, PROBE_CONCURRENCY, async (target) => {
-    const res = await probeGameServer(ctx, target.serverType, target.address)
+  // 为状态表批量写回预留至少 1 次 D1 子请求；按剩余预算动态挑选本轮可探测的服务器
+  const runnableTargets = targets.filter(() => budget.canSpend(2) && budget.spend(1))
+  const probePairs = await mapWithConcurrency(runnableTargets, PROBE_CONCURRENCY, async (target) => {
+    const res = await probeGameServer(ctx, target.serverType, target.address, {
+      canSpendExtra: () => budget.canSpend(2) && budget.spend(1),
+    })
     const result = res.ok
       ? res.result
       : baseOfflineResult(target.serverType, target.address, { error: res.error })
@@ -727,10 +815,7 @@ export async function pollServerSubscriptions(
   })
 
   const nextStates: ServerStateRecord[] = []
-  const probeOutcomeByKey = new Map<
-    string,
-    { probe: ServerProbeResult; state: ServerStateRecord }
-  >()
+  const probeOutcomeByKey = new Map<string, { probe: ServerProbeResult; state: ServerStateRecord }>()
 
   for (const { target, result } of probePairs) {
     const prev = prevStates.get(target.probeKey)
@@ -742,8 +827,9 @@ export async function pollServerSubscriptions(
       confirmedOnline = true
     } else {
       failStreak = (prev?.failStreak ?? 0) + 1
-      // 2 次连续失败防抖：上次在线时第 1 次失败暂维持在线判定，第 2 次起确认离线
-      const wasOnline = prev ? prev.online : true
+      // 若此前从未在线过（prev 不存在），首次探测失败直接判离线，避免产生幽灵离线告警；
+      // 仅对之前确认在线的服务器启用 2 次连续失败防抖
+      const wasOnline = prev ? prev.online : false
       confirmedOnline = wasOnline ? failStreak < 2 : false
     }
 
@@ -764,10 +850,16 @@ export async function pollServerSubscriptions(
     probeOutcomeByKey.set(target.probeKey, { probe: result, state })
   }
 
-  await upsertServerStates(ctx.db, nextStates)
+  const stateUpsertStmts = await upsertServerStates(ctx.db, nextStates)
+  budget.spend(stateUpsertStmts)
 
-  let alertsSent = 0
-  let paused = 0
+  const pendingSubUpdates: ServerSubAnnouncementUpdate[] = []
+  const pendingAlerts: Array<{
+    sub: ServerSubscription
+    alertText: string
+    nextOnline: boolean | null
+    nextOccupied: boolean | null
+  }> = []
 
   for (const sub of activeSubs) {
     const outcome = probeOutcomeByKey.get(sub.probeKey)
@@ -777,8 +869,9 @@ export async function pollServerSubscriptions(
     // 首次建立基线，不误发告警
     if (sub.lastAnnouncedOnline === null) {
       const baseOccupied =
-        state.online && probe.online && probe.playersOnline !== null ? probe.playersOnline > 0 : null
-      await updateServerSubAnnouncement(ctx.db, sub.subKey, {
+        state.online && probe.online && probe.playersOnline !== null ? probe.playersOnline > 0 : state.online ? null : false
+      pendingSubUpdates.push({
+        subKey: sub.subKey,
         lastAnnouncedOnline: state.online,
         lastAnnouncedOccupied: baseOccupied,
         failCount: sub.failCount,
@@ -787,7 +880,7 @@ export async function pollServerSubscriptions(
       continue
     }
 
-    // 处于 1 次失败防抖过渡态时，不做状态或人数变更推送
+    // 处于第 1 次失败防抖过渡态时，不做状态或人数变更推送
     if (!probe.online && state.online) {
       continue
     }
@@ -797,14 +890,12 @@ export async function pollServerSubscriptions(
     let nextOccupied = sub.lastAnnouncedOccupied
 
     if (sub.lastAnnouncedOnline && !state.online) {
-      // 在线 -> 离线（已过 2 次失败防抖）
       nextOnline = false
       nextOccupied = false
       if (sub.events.includes('status')) {
         alertText = formatServerOfflineAlert(sub)
       }
     } else if (!sub.lastAnnouncedOnline && state.online) {
-      // 离线 -> 恢复上线
       nextOnline = true
       nextOccupied = probe.playersOnline !== null ? probe.playersOnline > 0 : sub.lastAnnouncedOccupied
       if (sub.events.includes('status')) {
@@ -813,7 +904,6 @@ export async function pollServerSubscriptions(
         alertText = formatServerJoinAlert(sub, probe)
       }
     } else if (sub.lastAnnouncedOnline && state.online && probe.online && probe.playersOnline !== null) {
-      // 持续在线：检查人数 0 <-> >0 变化
       const nowOccupied = probe.playersOnline > 0
       if (sub.lastAnnouncedOccupied === null) {
         nextOccupied = nowOccupied
@@ -830,12 +920,12 @@ export async function pollServerSubscriptions(
       }
     }
 
-    const stateChanged =
-      nextOnline !== sub.lastAnnouncedOnline || nextOccupied !== sub.lastAnnouncedOccupied
+    const stateChanged = nextOnline !== sub.lastAnnouncedOnline || nextOccupied !== sub.lastAnnouncedOccupied
 
     if (!alertText) {
       if (stateChanged) {
-        await updateServerSubAnnouncement(ctx.db, sub.subKey, {
+        pendingSubUpdates.push({
+          subKey: sub.subKey,
           lastAnnouncedOnline: nextOnline,
           lastAnnouncedOccupied: nextOccupied,
           failCount: sub.failCount,
@@ -845,6 +935,29 @@ export async function pollServerSubscriptions(
       continue
     }
 
+    pendingAlerts.push({ sub, alertText, nextOnline, nextOccupied })
+  }
+
+  // 先为静默基线/状态复位预留预算（限制不超过剩余预算）
+  const flushUpdates: ServerSubAnnouncementUpdate[] = []
+  for (const upd of pendingSubUpdates) {
+    if (!budget.spend(1)) break
+    flushUpdates.push(upd)
+  }
+
+  let alertsSent = 0
+  let paused = 0
+  let deferred = 0
+
+  for (const item of pendingAlerts) {
+    // 每条推送消耗 2（sendMessage 含潜在 token 刷新）+ 1（D1 更新）= 3 子请求
+    if (!budget.canSendMessage(3)) {
+      deferred += 1
+      continue
+    }
+    budget.recordSendMessage(3)
+
+    const { sub, alertText, nextOnline, nextOccupied } = item
     let ok = false
     let errorDetail: string | undefined
     try {
@@ -857,7 +970,8 @@ export async function pollServerSubscriptions(
 
     if (ok) {
       alertsSent += 1
-      await updateServerSubAnnouncement(ctx.db, sub.subKey, {
+      flushUpdates.push({
+        subKey: sub.subKey,
         lastAnnouncedOnline: nextOnline,
         lastAnnouncedOccupied: nextOccupied,
         failCount: 0,
@@ -866,7 +980,8 @@ export async function pollServerSubscriptions(
     } else {
       const nextFail = sub.failCount + 1
       const shouldPause = nextFail >= MAX_PUSH_FAILURES
-      await updateServerSubAnnouncement(ctx.db, sub.subKey, {
+      flushUpdates.push({
+        subKey: sub.subKey,
         lastAnnouncedOnline: sub.lastAnnouncedOnline,
         lastAnnouncedOccupied: sub.lastAnnouncedOccupied,
         failCount: nextFail,
@@ -886,5 +1001,7 @@ export async function pollServerSubscriptions(
     }
   }
 
-  return { probedServers: targets.length, alertsSent, paused }
+  await applyServerSubUpdates(ctx.db, flushUpdates)
+
+  return { probedServers: probePairs.length, alertsSent, paused, deferred }
 }

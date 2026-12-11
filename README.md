@@ -3,8 +3,8 @@
 QFlareBot **游戏雷达**插件：提供 **Steam 现价/史低查询与降价订阅**、**Minecraft / Steam / HTTP / 自定义 Probe 游戏服状态查询与上下线监控**，以及统一的 **Agent 工具协议（`apiVersion: 5`）**。
 
 - **零第三方运行时依赖**：纯 TypeScript + Web `fetch`，极低冷启动 CPU 与打包体积。
-- **Workers Free Tier 友好**：无中间件、D1 `WITHOUT ROWID` + 批量 UPSERT、按 `(country, appid)` 与 `(server_type, address)` 跨群去重轮询、单次最多 15 服轮转、空闲分钟仅 1 次轻量元数据读。
-- **内置安全防线**：严格 SSRF 防护（拦截回环、内网、链路本地、云元数据、IPv4 映射 IPv6、非 http(s) 协议及内网重定向）、所有 API Key 均声明 `writeOnly: true`、推送连续失败 5 次自动暂停订阅。
+- **Workers Free Tier 友好**：无中间件、D1 `WITHOUT ROWID` + 批量 UPSERT、定时任务错峰单阶段执行并内置软子请求预算（32/tick、主动推送上限 8/tick、游戏服单轮 8 服轮转），空闲分钟仅 1 次轻量元数据读。
+- **内置安全防线**：严格 SSRF 防护（拦截回环、内网、链路本地、云元数据、特殊用途 IPv6、超长前导零 IPv4 变形、非 http(s) 协议及内网重定向）、所有 API Key 均声明 `writeOnly: true`、推送连续失败 5 次自动暂停订阅。
 
 ## 功能与指令
 
@@ -34,6 +34,8 @@ QFlareBot **游戏雷达**插件：提供 **Steam 现价/史低查询与降价�
 - `steam`：配置 Steam Web API Key 时查 `IGameServersService/GetServerList`（含实时人数与地图）；留空降级为免密钥 `ISteamApps/GetServersAtAddress`
 - `http`：探测公网 HTTP(S) 状态接口，自动解析常见 JSON 在线/人数字段并校验重定向防 SSRF
 - `probe`：对接自建 GameDig HTTP 桥接服务（配置 `custom_probe_url` 与可选 Bearer Token）
+
+> **自建 HTTP Probe 安全提示**：虽然插件会对用户输入的服务器地址做静态 SSRF 校验，但在 Cloudflare Workers 侧无法预知公网域名的 DNS 解析结果（如 DNS 重绑定指向内网）。部署自建 GameDig HTTP 桥接服务时，请务必在桥接服务端对 DNS 解析后的目标 IP 再次执行内网/回环/元数据段拦截，并开启 Bearer Token 鉴权。
 
 支持 3 类监控事件：
 - `status`：上下线切换通知（离线内置 **连续 2 次探测失败防抖**，消除网络抖动误报）
