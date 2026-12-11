@@ -447,17 +447,33 @@ describe('Steam query, 3-tier fallback, proxy SSRF, ITAD storelow/v2 & caching',
     expect(seenHeaders.some((s) => s.url.includes('filters=price_overview') && s.ua?.includes('Mozilla/5.0'))).toBe(true)
   })
 
-  it('Tier 1 与 Tier 2 同时 403 时自动降级 Tier 3 (ITAD) 完成搜索、单游戏查价与 Cron 批量轮询推送', async () => {
-    mockFetch((url) => {
+  it('Tier 1 与 Tier 2 同时 403 时自动降级 Tier 3 (ITAD) 完成搜索、单游戏查价、F2P 识别与 Cron 去重批量轮询', async () => {
+    const fetchSpy = mockFetch((url, init) => {
       if (url.includes('steampowered.com')) return new Response('akamai 403', { status: 403 })
       if (url.includes('/games/search/v1')) {
-        return Response.json([{ id: 'itad-elden', title: 'ELDEN RING' }])
+        return Response.json([
+          { id: 'itad-elden', title: 'ELDEN RING' },
+          { id: 'itad-cs2', title: 'Counter-Strike 2' },
+          { id: 'itad-promo', title: 'Free Promo Game' },
+        ])
       }
       if (url.includes('/lookup/shop/61/id/v1')) {
-        return Response.json({ 'itad-elden': ['app/1245620'] })
+        return Response.json({
+          'itad-elden': ['app/1245620'],
+          'itad-cs2': ['app/730'],
+          'itad-promo': ['app/555001'],
+        })
       }
       if (url.includes('/lookup/id/shop/61/v1')) {
-        return Response.json({ 'app/1245620': 'itad-elden' })
+        const body = JSON.parse(String(init?.body ?? '[]')) as string[]
+        const out: Record<string, string | null> = {}
+        for (const k of body) {
+          if (k === 'app/1245620') out[k] = 'itad-elden'
+          else if (k === 'app/730') out[k] = 'itad-cs2'
+          else if (k === 'app/555001') out[k] = 'itad-promo'
+          else out[k] = null
+        }
+        return Response.json(out)
       }
       if (url.includes('/games/prices/v3')) {
         return Response.json([
@@ -470,6 +486,28 @@ describe('Steam query, 3-tier fallback, proxy SSRF, ITAD storelow/v2 & caching',
                 regular: { amount: 298, amountInt: 29800, currency: 'CNY' },
                 cut: 50,
                 storeLow: { amount: 149, amountInt: 14900, currency: 'CNY' },
+              },
+            ],
+          },
+          {
+            id: 'itad-cs2',
+            deals: [
+              {
+                shop: { id: 61, name: 'Steam' },
+                price: { amount: 0, amountInt: 0, currency: 'CNY' },
+                regular: { amount: 0, amountInt: 0, currency: 'CNY' },
+                cut: 0,
+              },
+            ],
+          },
+          {
+            id: 'itad-promo',
+            deals: [
+              {
+                shop: { id: 61, name: 'Steam' },
+                price: { amount: 0, amountInt: 0, currency: 'CNY' },
+                regular: { amount: 59, amountInt: 5900, currency: 'CNY' },
+                cut: 100,
               },
             ],
           },
@@ -488,13 +526,15 @@ describe('Steam query, 3-tier fallback, proxy SSRF, ITAD storelow/v2 & caching',
 
     const { ctx } = await setupContext({ config: { itad_api_key: 'itad-k', steam_poll_minutes: 60 } })
 
-    // 1) 搜索降级到 ITAD（search/v1 + reverse lookup + prices/v3）
+    // 1) 搜索降级到 ITAD（准确区分 F2P 与 -100% 限免促销）
     const searchRes = await searchSteamStore('Elden', 'CN', 5000, { itadApiKey: 'itad-k' })
     expect(searchRes.error).toBeUndefined()
-    expect(searchRes.hits).toHaveLength(1)
-    expect(searchRes.hits[0]).toMatchObject({ appid: 1245620, name: 'ELDEN RING', priceCents: 14900, discountPct: 50 })
+    expect(searchRes.hits).toHaveLength(3)
+    expect(searchRes.hits[0]).toMatchObject({ appid: 1245620, name: 'ELDEN RING', priceCents: 14900, discountPct: 50, isFree: false })
+    expect(searchRes.hits[1]).toMatchObject({ appid: 730, isFree: true })
+    expect(searchRes.hits[2]).toMatchObject({ appid: 555001, priceCents: 0, originalCents: 5900, discountPct: 100, isFree: false })
 
-    // 2) 单游戏查价降级到 ITAD prices/v3 + storelow/v2
+    // 2) 单游戏查价降级到 ITAD：F2P 订阅被拒（FREE_GAME），-100% 限免允许订阅
     const priceRes = await invokeTool(ctx, 'steam_price', { query: '1245620' })
     expect(priceRes.status).toBe('success')
     expect((priceRes.output as { card: { priceCents: number; histLowCents: number; histLowStatus: string } }).card).toMatchObject({
@@ -502,13 +542,104 @@ describe('Steam query, 3-tier fallback, proxy SSRF, ITAD storelow/v2 & caching',
       histLowCents: 14900,
       histLowStatus: 'match_low',
     })
+    expect((await invokeTool(ctx, 'steam_subscribe', { action: 'add', query: '730' })).error).toMatchObject({ code: 'FREE_GAME' })
+    expect((await invokeTool(ctx, 'steam_subscribe', { action: 'add', query: '555001' })).status).toBe('success')
 
-    // 3) Cron 批量轮询同样降级到 ITAD prices/v3 并成功推送
-    await upsertSteamSub(ctx.db, {
+    // 3) Cron 批量轮询降级到 ITAD：含未映射游戏 888888 时，/lookup/id/shop/61/v1 本轮只调用 1 次不重复调用
+    const { ctx: ctxBatch } = await setupContext({ config: { itad_api_key: 'itad-k', steam_poll_minutes: 60 } })
+    await upsertSteamSub(ctxBatch.db, {
       scene: 'group', targetId: 'g-itad', appid: 1245620, country: 'CN', gameName: 'ELDEN RING', mode: 'any_sale', targetCents: null, createdBy: 'u1',
     })
+    await upsertSteamSub(ctxBatch.db, {
+      scene: 'group', targetId: 'g-itad', appid: 888888, country: 'CN', gameName: 'Unmapped', mode: 'any_sale', targetCents: null, createdBy: 'u1',
+    })
+    fetchSpy.mockClear()
+    await runPollCron(ctxBatch, T0)
+    expect(ctxBatch.api.calls.filter((c) => c.path === 'send:group:g-itad')).toHaveLength(1)
+    expect(fetchSpy.mock.calls.filter(([u]) => String(u).includes('/lookup/id/shop/61/v1'))).toHaveLength(1)
+  })
+
+  it('GetItems/v1 返回 { response: {} } 或数组 response、SearchSuggestions/v1 返回异常格式时自动降级 Tier 2', async () => {
+    mockFetch((url) => {
+      if (url.includes('GetItems/v1')) return Response.json({ response: {} })
+      if (url.includes('SearchSuggestions/v1')) return Response.json({ response: [] })
+      if (url.includes('store.steampowered.com/api/storesearch')) {
+        return Response.json({ items: [{ id: 1245620, name: 'ELDEN RING', price: { currency: 'CNY', initial: 29800, final: 17880 } }] })
+      }
+      if (url.includes('store.steampowered.com/api/appdetails')) {
+        return steamDetailsJson(1245620, '艾尔登法环', { initial: 29800, final: 14900, discount_percent: 50 })
+      }
+      return new Response('not found', { status: 404 })
+    })
+
+    const { ctx } = await setupContext({ config: { steam_poll_minutes: 60 } })
+    const searchRes = await searchSteamStore('Elden', 'CN', 5000)
+    expect(searchRes.error).toBeUndefined()
+    expect(searchRes.hits[0]?.appid).toBe(1245620)
+
+    const singleRes = await invokeTool(ctx, 'steam_price', { query: '1245620' })
+    expect(singleRes.status).toBe('success')
+    expect((singleRes.output as { card: { priceCents: number } }).card.priceCents).toBe(14900)
+
+    await upsertSteamSub(ctx.db, {
+      scene: 'group', targetId: 'g-malformed', appid: 1245620, country: 'CN', gameName: '艾尔登法环', mode: 'any_sale', targetCents: null, createdBy: 'u1',
+    })
     await runPollCron(ctx, T0)
-    expect(ctx.api.calls.filter((c) => c.path === 'send:group:g-itad')).toHaveLength(1)
+    expect(ctx.api.calls.filter((c) => c.path === 'send:group:g-malformed')).toHaveLength(1)
+  })
+
+  it('三级降级共享总截止时间（<=10.5s），Tier 1/2 封顶为 Tier 3 留足预算，预算耗尽立即中止', async () => {
+    let now = T0
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const origSetTimeout = globalThis.setTimeout
+    const recordedTimeouts: number[] = []
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: Parameters<typeof globalThis.setTimeout>[0], ms?: number, ...args: unknown[]) => {
+      if (typeof ms === 'number') recordedTimeouts.push(ms)
+      return origSetTimeout(fn, ms, ...(args as []))
+    }) as typeof globalThis.setTimeout)
+
+    // 1) timeoutMs=15000 被总预算封顶到 10500ms：Tier 1 <=4000ms，Tier 2 <=3500ms，留 >=3000ms 给 Tier 3 成功完成
+    mockFetch((url) => {
+      if (url.includes('api.steampowered.com')) {
+        now += 4000
+        return new Response('timeout', { status: 504 })
+      }
+      if (url.includes('store.steampowered.com')) {
+        now += 3500
+        return new Response('timeout', { status: 504 })
+      }
+      if (url.includes('/games/search/v1')) {
+        now += 500
+        return Response.json([{ id: 'itad-1', title: 'Game 1' }])
+      }
+      if (url.includes('/lookup/shop/61/id/v1')) {
+        now += 500
+        return Response.json({ 'itad-1': ['app/100'] })
+      }
+      if (url.includes('/games/prices/v3')) {
+        return Response.json([{ id: 'itad-1', deals: [{ shop: { id: 61 }, price: { amount: 50, currency: 'CNY' }, regular: { amount: 100, currency: 'CNY' }, cut: 50 }] }])
+      }
+      return new Response('404', { status: 404 })
+    })
+
+    const res = await searchSteamStore('Game', 'CN', 15_000, { itadApiKey: 'itad-k' })
+    expect(res.error).toBeUndefined()
+    expect(res.hits[0]?.appid).toBe(100)
+    expect(recordedTimeouts[0]).toBe(4000) // Tier 1 cap
+    expect(recordedTimeouts[1]).toBe(3500) // Tier 2 cap
+    expect(recordedTimeouts[2]).toBe(3000) // Tier 3 search remaining (10500 - 4000 - 3500)
+    expect(recordedTimeouts[3]).toBe(2500) // Tier 3 map remaining
+    expect(recordedTimeouts[4]).toBe(2000) // Tier 3 prices remaining
+
+    // 2) 若 Tier 1 直接耗尽整个总预算（>=10500ms），立即返回超时不再调用 Tier 2/3
+    const exhaustedSpy = mockFetch(() => {
+      now += 10_600
+      return new Response('hang', { status: 504 })
+    })
+    const exhausted = await searchSteamStore('Game', 'CN', 15_000, { itadApiKey: 'itad-k' })
+    expect(exhausted.errorCode).toBe('UPSTREAM_ERROR')
+    expect(exhausted.error).toContain('总超时预算')
+    expect(exhaustedSpy).toHaveBeenCalledTimes(1)
   })
 
   it('Tier 1 请求期间 AbortSignal 中止立即透传 AbortError，不触发 Tier 2/3 降级', async () => {
@@ -543,6 +674,10 @@ describe('Steam query, 3-tier fallback, proxy SSRF, ITAD storelow/v2 & caching',
     expect(applySteamProxy('https://api.steampowered.com/x', 'http://127.0.0.1:8080').ok).toBe(false)
     expect(applySteamProxy('https://api.steampowered.com/x', 'http://169.254.169.254/{url}').ok).toBe(false)
     expect(applySteamProxy('https://api.steampowered.com/x', 'https://{url}.evil.com/p').ok).toBe(false)
+    expect(applySteamProxy('https://api.steampowered.com/x', 'https://proxy.example.com/steam#foo').ok).toBe(false)
+    expect(applySteamProxy('https://api.steampowered.com/x', 'https://proxy.example.com/steam#{url}').ok).toBe(false)
+    expect(applySteamProxy('https://api.steampowered.com/x', 'https://proxy.example.com/steam#').ok).toBe(false)
+    expect(applySteamProxy('https://api.steampowered.com/x', 'https://proxy.example.com:{url}/steam').ok).toBe(false)
 
     // 2) 合法代理只代理 Steam 域名，ITAD 直连且代理请求带 redirect: 'manual'
     const calls: Array<{ url: string; redirect?: RequestInit['redirect'] }> = []
