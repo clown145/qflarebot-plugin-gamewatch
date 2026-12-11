@@ -106,8 +106,8 @@ export function buildSteamHelpMessage(config: Config): OutgoingMessage {
     keyboard: keyboard([
       [
         button.command('查游戏价格', '/steam ', { style: 1 }),
-        button.command('订阅降价', '/steam 订阅 ', { style: 0 }),
-        button.command('我的订阅', '/steam 列表', { style: 0 }),
+        button.command('订阅降价', '/steam 订阅 ', { style: 1 }),
+        button.command('我的订阅', '/steam 列表', { style: 1, enter: true }),
       ],
     ]),
   }
@@ -126,7 +126,7 @@ export function buildSteamCandidatesMessage(session: SteamSearchSession): Outgoi
     buttons.push(
       button.callback(numberedButtonLabel(num, hit.name), `${session.id}:${idx}`, {
         id: `gw_pick${idx}`,
-        style: idx === 0 ? 1 : 0,
+        style: 1,
       }),
     )
   })
@@ -193,7 +193,7 @@ export function buildSteamPriceCardMessage(card: SteamPriceCardData): OutgoingMe
         }),
         button.callback(card.itadConfigured ? '订阅打折' : '订阅追踪低价', `${altMode}:${card.appid}:${card.country}`, {
           id: 'gw_sub_alt',
-          style: 0,
+          style: 1,
         }),
         button.command('设目标价', `/steam 订阅 ${card.appid} `, { style: 0 }),
       ],
@@ -243,8 +243,8 @@ export function buildServerHelpMessage(config: Config): OutgoingMessage {
     keyboard: keyboard([
       [
         button.command('查MC服', '/srv ', { style: 1 }),
-        button.command('订阅游戏服', '/srv 订阅 ', { style: 0 }),
-        button.command('已订阅列表', '/srv 列表', { style: 0 }),
+        button.command('订阅游戏服', '/srv 订阅 ', { style: 1 }),
+        button.command('已订阅列表', '/srv 列表', { style: 1, enter: true }),
       ],
     ]),
   }
