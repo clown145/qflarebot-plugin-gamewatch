@@ -114,14 +114,14 @@ function parseIpv6ToGroups(raw: string): number[] | null {
   const halves = text.split('::')
   if (halves.length > 2) return null
 
-  const parseHalf = (seg: string): number[] | null => {
+  const parseHalf = (seg: string, allowIpv4: boolean): number[] | null => {
     if (!seg) return []
     const tokens = seg.split(':')
     const out: number[] = []
     for (let i = 0; i < tokens.length; i++) {
       const tok = tokens[i]!
       if (tok.includes('.')) {
-        if (i !== tokens.length - 1) return null
+        if (!allowIpv4 || i !== tokens.length - 1) return null
         const v4 = parseIpv4ToUint32(tok)
         if (v4 === null) return null
         out.push((v4 >>> 16) & 0xffff, v4 & 0xffff)
@@ -134,11 +134,11 @@ function parseIpv6ToGroups(raw: string): number[] | null {
   }
 
   if (halves.length === 1) {
-    const groups = parseHalf(halves[0]!)
+    const groups = parseHalf(halves[0]!, true)
     return groups && groups.length === 8 ? groups : null
   }
-  const left = parseHalf(halves[0]!)
-  const right = parseHalf(halves[1]!)
+  const left = parseHalf(halves[0]!, false)
+  const right = parseHalf(halves[1]!, true)
   if (!left || !right) return null
   const missing = 8 - (left.length + right.length)
   return missing >= 1 ? [...left, ...new Array<number>(missing).fill(0), ...right] : null

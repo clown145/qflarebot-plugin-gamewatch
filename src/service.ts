@@ -121,10 +121,6 @@ function inferDefaultServerType(address: string): ServerType {
   return /^https?:\/\//i.test(address.trim()) ? 'http' : 'mc_java'
 }
 
-function classifySteamError(error?: string): string {
-  return error && (error.includes('HTTP') || error.includes('超时')) ? 'UPSTREAM_ERROR' : 'NOT_FOUND'
-}
-
 function assertActorScene(
   actor: Pick<ActorScope, 'scene' | 'targetId'>,
 ): { ok: true; scene: ChatScene; targetId: string } | { ok: false; error: string } {
@@ -237,7 +233,7 @@ export function createGameWatchService(ctx: PluginContext<Config>): GameWatchSer
 
     const cardRes = await fetchSteamPriceCard(ctx, appid, { country, knownName, signal })
     if (!cardRes.card) {
-      return { ok: false, action: 'add', code: classifySteamError(cardRes.error), error: cardRes.error ?? `未找到 AppID ${appid}` }
+      return { ok: false, action: 'add', code: cardRes.errorCode, error: cardRes.error }
     }
     if (cardRes.card.isFree) {
       return { ok: false, action: 'add', code: 'FREE_GAME', error: `《${cardRes.card.name}》是免费游戏，无需订阅降价提醒` }
@@ -352,7 +348,7 @@ export function createGameWatchService(ctx: PluginContext<Config>): GameWatchSer
       const directAppId = parseAppId(query)
       if (directAppId !== null) {
         const res = await fetchSteamPriceCard(ctx, directAppId, { country, signal })
-        if (!res.card) return { ok: false, mode: 'not_found', code: classifySteamError(res.error), error: res.error ?? '未找到对应 Steam 游戏' }
+        if (!res.card) return { ok: false, mode: 'not_found', code: res.errorCode, error: res.error }
         return { ok: true, mode: 'single', country, card: res.card }
       }
 
@@ -364,7 +360,7 @@ export function createGameWatchService(ctx: PluginContext<Config>): GameWatchSer
         const only = search.hits[0]!
         const res = await fetchSteamPriceCard(ctx, only.appid, { country, knownName: only.name, signal })
         if (res.card) return { ok: true, mode: 'single', country, card: res.card }
-        return { ok: false, mode: 'not_found', code: classifySteamError(res.error), error: res.error ?? '获取 Steam 游戏详情失败' }
+        return { ok: false, mode: 'not_found', code: res.errorCode, error: res.error }
       }
 
       const top5 = search.hits.slice(0, 5)

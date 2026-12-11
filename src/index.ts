@@ -14,7 +14,6 @@ import { pollServerSubscriptions } from './server.js'
 import {
   createGameWatchService,
   parseAppId,
-  type GameWatchService,
   type ServerStatusOutput,
   type ServerSubscribeOutput,
   type SteamPriceQueryOutput,

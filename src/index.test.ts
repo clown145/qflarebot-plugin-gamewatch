@@ -17,6 +17,7 @@ import {
 } from '@qqbot/sdk'
 import { createMockContext, createRecordingApi, runButton, runCommand } from '@qqbot/sdk/testing'
 import plugin, { type Config } from './index.js'
+import { fetchJson, readBoundedText } from './http.js'
 import { computeNextServerState, probeGameServer } from './server.js'
 import { validateHostPort, validateHttpUrl } from './ssrf.js'
 import {
@@ -270,7 +271,7 @@ describe('SSRF protection', () => {
       '127.0.0.08', '0177.0.0.08', '127.0.0.1.999', 'example.1234', '2130706433',
       '10.0.0.1', '172.16.0.1', '172.31.255.254', '192.168.1.1:25565', '192.88.99.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '224.0.0.1',
       '::1', '[::1]:25565', 'fc00::1', 'fe80::1', 'ff02::1', '::ffff:127.0.0.1', '::ffff:7f00:1', '64:ff9b::127.0.0.1', '2002:7f00:0001::1',
-      '2001::1', '2001:0:4136:e378::1', '2001:2::1', '2001:10::1', '2001:20::1',
+      '127.0.0.1::1', '2001::1', '2001:0:4136:e378::1', '2001:2::1', '2001:10::1', '2001:20::1',
     ]
     for (const h of blockedHosts) expect(validateHostPort(h).ok, h).toBe(false)
 
@@ -611,6 +612,54 @@ describe('Game server probes, HTTP 3xx, AbortSignal & monitoring', () => {
     expect(await ctx.db.all('SELECT * FROM {idem_keys}')).toHaveLength(0)
   })
 
+  it('慢速/卡死响应体在 timeoutMs 内超时并取消流；读取中途 AbortSignal 立即取消流并抛 AbortError；重定向共享总截止时间', async () => {
+    const makeStallingResponse = (onCancel: () => void) =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"online":'))
+          },
+          cancel() {
+            onCancel()
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+
+    // 1) 响应头秒返但响应体卡死 -> fetchJson 在 timeoutMs 内超时并取消底层流
+    let slowCancelled = false
+    mockFetch(() => makeStallingResponse(() => { slowCancelled = true }))
+    const slowRes = await fetchJson('https://slow.example.com/status', { timeoutMs: 60, label: 'slow' })
+    expect(slowRes.ok).toBe(false)
+    if (!slowRes.ok) expect(slowRes.error).toContain('请求超时')
+    expect(slowCancelled).toBe(true)
+
+    // 2) readBoundedText 读取中途触发 AbortSignal -> 立即取消流并抛 AbortError
+    let midCancelled = false
+    const ac = new AbortController()
+    const stalledRes = makeStallingResponse(() => { midCancelled = true })
+    setTimeout(() => ac.abort(new Error('mid-body cancel')), 20)
+    await expect(readBoundedText(stalledRes, 1024, ac.signal)).rejects.toMatchObject({ name: 'AbortError' })
+    expect(midCancelled).toBe(true)
+
+    // 3) 多跳重定向共享总 deadline（第一跳耗尽剩余时间后第二跳不重置整段 timeoutMs）
+    const { ctx } = await setupContext({ config: { request_timeout_ms: 1500 } })
+    let now = T0
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    let hop = 0
+    mockFetch((url) => {
+      hop += 1
+      if (url === 'https://hop1.example.com/') {
+        now += 1600 // 第 1 跳已耗尽 1500ms 总预算
+        return new Response('', { status: 302, headers: { location: 'https://hop2.example.com/' } })
+      }
+      return Response.json({ online: true })
+    })
+    const redirTimeout = await probeGameServer(ctx, 'http', 'https://hop1.example.com/')
+    expect(hop).toBe(1) // 未再发起第 2 跳
+    expect(redirTimeout.ok && !redirTimeout.result.online && redirTimeout.result.error?.includes('请求超时')).toBe(true)
+  })
+
   it('游戏服 2 次失败防抖、恢复/上线/空服告警、别名查服、列表与退订全流程', async () => {
     let srv = { online: true, players: 0, names: [] as string[] }
     mockFetch(() => mcStatusJson(srv.online, srv.players, srv.names))
@@ -742,6 +791,16 @@ describe('core.tools idempotency, retryable flags & replySafe fallback', () => {
     expect((await invokeTool(ctx, 'server_subscribe', { action: 'add', alias: 'has space', address: 'mc.example.com' })).error).toMatchObject({ code: 'INVALID_ARGUMENT', retryable: false })
     expect((await invokeTool(ctx, 'steam_price', { query: '500500' })).error).toMatchObject({ code: 'UPSTREAM_ERROR', retryable: true })
 
+    // 底层网络抛 TypeError('fetch failed') 必须显式归类为 UPSTREAM_ERROR（retryable: true），不误判 NOT_FOUND
+    mockFetch(() => {
+      throw new TypeError('fetch failed')
+    })
+    expect((await invokeTool(ctx, 'steam_price', { query: '1245620' })).error).toMatchObject({
+      code: 'UPSTREAM_ERROR',
+      retryable: true,
+    })
+
+    mockFetch(() => steamDetailsJson(1245620, 'ELDEN RING', { initial: 924000, final: 924000, discount_percent: 0, currency: 'JPY' }))
     const jpSub = await invokeTool(ctx, 'steam_subscribe', { action: 'add', query: '1245620', country: 'JP', mode: 'any_sale' })
     expect(jpSub.status).toBe('success')
     expect((jpSub.output as { subscription: { country: string } }).subscription.country).toBe('JP')

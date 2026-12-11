@@ -1,8 +1,6 @@
 import type { PluginContext } from '@qqbot/sdk'
 import {
-  clampInt,
   createAbortError,
-  DEFAULT_CONFIG,
   MAX_PUSH_FAILURES,
   throwIfAborted,
   type ChatScene,
@@ -10,18 +8,55 @@ import {
   type SubrequestBudget,
 } from './types.js'
 
+const DEFAULT_MAX_JSON_BYTES = 1024 * 1024
+
 export async function cancelBody(res: Response): Promise<void> {
   await res.body?.cancel().catch(() => {})
 }
 
-export async function readBoundedText(res: Response, maxBytes: number): Promise<string> {
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  throwIfAborted(signal)
+  let onAbort: (() => void) | undefined
+  const abortPromise = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason instanceof Error ? signal.reason : createAbortError(signal.reason))
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+  void promise.catch(() => {})
+  return Promise.race([promise, abortPromise]).finally(() => {
+    if (onAbort) signal.removeEventListener('abort', onAbort)
+  })
+}
+
+/** 按字节上限读取响应体，并在读取全过程响应 AbortSignal/超时立即取消流并抛错 */
+export async function readBoundedText(res: Response, maxBytes: number, signal?: AbortSignal): Promise<string> {
+  throwIfAborted(signal)
   const reader = res.body?.getReader()
-  if (!reader) return (await res.text()).slice(0, maxBytes)
+  if (!reader) {
+    const text = await raceWithAbort(res.text(), signal)
+    throwIfAborted(signal)
+    return text.slice(0, maxBytes)
+  }
+
   const chunks: Uint8Array[] = []
   let total = 0
+  let onAbort: (() => void) | undefined
+  const abortPromise = signal
+    ? new Promise<never>((_, reject) => {
+        onAbort = () => {
+          void reader.cancel().catch(() => {})
+          reject(signal.reason instanceof Error ? signal.reason : createAbortError(signal.reason))
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+      })
+    : null
+
   try {
     while (total < maxBytes) {
-      const { done, value } = await reader.read()
+      throwIfAborted(signal)
+      const readPromise = reader.read()
+      if (abortPromise) void readPromise.catch(() => {})
+      const { done, value } = abortPromise ? await Promise.race([readPromise, abortPromise]) : await readPromise
       if (done) break
       if (!value) continue
       const take = Math.min(value.byteLength, maxBytes - total)
@@ -29,8 +64,11 @@ export async function readBoundedText(res: Response, maxBytes: number): Promise<
       total += take
     }
   } finally {
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort)
     await reader.cancel().catch(() => {})
   }
+
+  throwIfAborted(signal)
   const merged = new Uint8Array(total)
   let offset = 0
   for (const c of chunks) {
@@ -40,15 +78,20 @@ export async function readBoundedText(res: Response, maxBytes: number): Promise<
   return new TextDecoder().decode(merged)
 }
 
-/** 带超时的 fetch 封装，同时传播外部 AbortSignal（如 Agent 工具取消/超时） */
-export async function fetchWithTimeout(
+/**
+ * 作用域化的带超时 fetch 封装：
+ * 计时器与外部 AbortSignal 绑定会持续保持到 `consume(res, signal)` 完整消费/释放响应体后才清理，
+ * 彻底防止慢速响应体（tarpit）或读取中途取消逃脱超时与中止保护。
+ */
+export async function withFetchTimeout<T>(
   url: string,
   init: RequestInit,
   timeoutMs: number,
-  externalSignal?: AbortSignal,
-): Promise<Response> {
+  externalSignal: AbortSignal | undefined,
+  consume: (res: Response, signal: AbortSignal) => Promise<T>,
+): Promise<T> {
   throwIfAborted(externalSignal)
-  const safeTimeout = clampInt(timeoutMs, DEFAULT_CONFIG.request_timeout_ms, 1500, 15000)
+  const safeTimeout = Math.max(1, Math.min(15_000, Math.trunc(timeoutMs)))
   const controller = new AbortController()
   let timedOut = false
   const timer = setTimeout(() => {
@@ -59,9 +102,15 @@ export async function fetchWithTimeout(
   const onExternalAbort = () => controller.abort(createAbortError(externalSignal?.reason))
   externalSignal?.addEventListener('abort', onExternalAbort, { once: true })
 
+  let res: Response | undefined
   try {
-    return await fetch(url, { ...init, signal: controller.signal })
+    res = await fetch(url, { ...init, signal: controller.signal })
+    const out = await consume(res, controller.signal)
+    if (externalSignal?.aborted) throw createAbortError(externalSignal.reason)
+    if (timedOut) throw new Error(`请求超时（>${safeTimeout}ms）`)
+    return out
   } catch (err) {
+    if (res) await cancelBody(res)
     if (externalSignal?.aborted) throw createAbortError(externalSignal.reason)
     if (timedOut) throw new Error(`请求超时（>${safeTimeout}ms）`)
     throw err
@@ -75,7 +124,7 @@ type FetchJsonResult<T> =
   | { ok: true; status: number; data: T; latencyMs: number }
   | { ok: false; status: number | null; error: string; latencyMs: number }
 
-/** 统一 JSON 请求封装：自动传播 AbortSignal、释放非 2xx 响应体、可选响应体字节上限 */
+/** 统一 JSON 请求封装：超时与 AbortSignal 贯穿连接与响应体读取，自动释放非 2xx 响应体 */
 export async function fetchJson<T>(
   url: string,
   options: {
@@ -92,7 +141,7 @@ export async function fetchJson<T>(
   throwIfAborted(options.signal)
   const start = Date.now()
   try {
-    const res = await fetchWithTimeout(
+    return await withFetchTimeout(
       url,
       {
         method: options.method ?? 'GET',
@@ -102,16 +151,26 @@ export async function fetchJson<T>(
       },
       options.timeoutMs,
       options.signal,
+      async (res, bodySignal) => {
+        if (!res.ok) {
+          await cancelBody(res)
+          return {
+            ok: false as const,
+            status: res.status,
+            error: `${options.label} HTTP ${res.status}`,
+            latencyMs: Date.now() - start,
+          }
+        }
+        const text = await readBoundedText(res, options.maxBytes ?? DEFAULT_MAX_JSON_BYTES, bodySignal)
+        throwIfAborted(bodySignal)
+        return {
+          ok: true as const,
+          status: res.status,
+          data: JSON.parse(text) as T,
+          latencyMs: Date.now() - start,
+        }
+      },
     )
-    const latencyMs = Date.now() - start
-    if (!res.ok) {
-      await cancelBody(res)
-      return { ok: false, status: res.status, error: `${options.label} HTTP ${res.status}`, latencyMs }
-    }
-    const data = options.maxBytes
-      ? (JSON.parse(await readBoundedText(res, options.maxBytes)) as T)
-      : ((await res.json()) as T)
-    return { ok: true, status: res.status, data, latencyMs }
   } catch (err) {
     if (options.signal?.aborted) throw createAbortError(options.signal.reason)
     return {
@@ -157,7 +216,6 @@ export async function sendAlertBatch<T extends AlertDispatchItem>(
   let deferred = 0
 
   for (const item of items) {
-    // 每次主动推送预留 2 个子请求（sendMessage 含潜在 token 刷新）
     if (!budget.tryReserveSend(2)) {
       deferred += 1
       continue

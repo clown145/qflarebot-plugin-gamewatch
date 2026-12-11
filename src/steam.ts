@@ -314,7 +314,10 @@ export async function fetchSteamPriceCard(
   ctx: Pick<PluginContext<Config>, 'config' | 'db' | 'logger'>,
   appid: number,
   options: { country?: SteamCountry; knownName?: string; signal?: AbortSignal; now?: number } = {},
-): Promise<{ card: SteamPriceCardData | null; error?: string }> {
+): Promise<
+  | { card: SteamPriceCardData; error?: never; errorCode?: never }
+  | { card: null; error: string; errorCode: 'UPSTREAM_ERROR' | 'NOT_FOUND' }
+> {
   throwIfAborted(options.signal)
   const country = options.country ?? ctx.config.steam_country ?? DEFAULT_CONFIG.steam_country
   const timeoutMs = clampInt(ctx.config.request_timeout_ms, DEFAULT_CONFIG.request_timeout_ms, 1500, 15000)
@@ -324,7 +327,9 @@ export async function fetchSteamPriceCard(
   const cached = await getSteamGameCache(ctx.db, country, appid)
   const liveRes = await fetchSteamSingleApp(appid, country, timeoutMs, options.signal)
   if (!liveRes.detail) {
-    return { card: null, error: liveRes.error ?? `未找到 Steam AppID ${appid}（可能不存在或当前区域不可见）` }
+    return liveRes.error
+      ? { card: null, error: liveRes.error, errorCode: 'UPSTREAM_ERROR' }
+      : { card: null, error: `未找到 Steam AppID ${appid}（可能不存在或当前区域不可见）`, errorCode: 'NOT_FOUND' }
   }
 
   const detail = liveRes.detail

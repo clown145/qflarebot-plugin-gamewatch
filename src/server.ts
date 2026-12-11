@@ -5,7 +5,7 @@ import {
   formatServerOfflineAlert,
   formatServerRecoveredAlert,
 } from './cards.js'
-import { cancelBody, fetchJson, fetchWithTimeout, readBoundedText, sendAlertBatch } from './http.js'
+import { cancelBody, fetchJson, readBoundedText, sendAlertBatch, withFetchTimeout } from './http.js'
 import { validateHostPort, validateHttpUrl, type SsrfValidationResult } from './ssrf.js'
 import {
   applyServerSubUpdates,
@@ -284,75 +284,95 @@ async function probeHttpEndpoint(url: string, timeoutMs: number, options: ProbeO
   const { signal, canSpendExtra } = options
   throwIfAborted(signal)
   const start = Date.now()
+  const totalTimeoutMs = Math.max(1, Math.min(15_000, Math.trunc(timeoutMs)))
+  const deadline = start + totalTimeoutMs
   let currentUrl = url
 
   try {
-    let res: Response | null = null
     for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
-      res = await fetchWithTimeout(
+      const remainingMs = deadline - Date.now()
+      if (remainingMs <= 0) {
+        return makeProbeResult('http', url, { latencyMs: Date.now() - start, error: `请求超时（>${totalTimeoutMs}ms）` })
+      }
+
+      const step = await withFetchTimeout(
         currentUrl,
         { method: 'GET', redirect: 'manual', headers: { accept: 'application/json, text/plain;q=0.8, */*;q=0.5' } },
-        timeoutMs,
+        remainingMs,
         signal,
-      )
-      if (res.status < 300 || res.status >= 400) break
+        async (res, hopSignal) => {
+          if (res.status >= 300 && res.status < 400) {
+            const location = res.headers.get('location')
+            await cancelBody(res)
+            return { kind: 'redirect' as const, status: res.status, location }
+          }
 
-      const location = res.headers.get('location')
-      await cancelBody(res)
-      if (!location) {
-        return makeProbeResult('http', url, { httpStatus: res.status, latencyMs: Date.now() - start, error: `HTTP ${res.status}（缺少重定向目标 Location）` })
+          const latencyMs = Date.now() - start
+          const httpOk = res.status >= 200 && res.status < 300
+          const ct = (res.headers.get('content-type') ?? '').toLowerCase()
+
+          if (httpOk && ct.includes('application/json')) {
+            const rawText = await readBoundedText(res, MAX_HTTP_BODY_BYTES, hopSignal)
+            throwIfAborted(hopSignal)
+            try {
+              const parsed = JSON.parse(rawText) as unknown
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                const summary = parseJsonStatusSummary(parsed as Record<string, unknown>)
+                return {
+                  kind: 'done' as const,
+                  result: makeProbeResult('http', url, {
+                    online: summary.onlineOverride ?? true,
+                    playersOnline: summary.playersOnline,
+                    playersMax: summary.playersMax,
+                    samplePlayers: summary.samplePlayers,
+                    version: summary.version,
+                    motd: summary.motd,
+                    map: summary.map,
+                    latencyMs,
+                    httpStatus: res.status,
+                  }),
+                }
+              }
+            } catch {
+              // 合法 HTTP 2xx 响应体不是有效 JSON 时，回退为普通 HTTP 2xx 存活结果
+            }
+          } else {
+            await cancelBody(res)
+          }
+
+          return {
+            kind: 'done' as const,
+            result: makeProbeResult('http', url, {
+              online: httpOk,
+              motd: `HTTP ${res.status}`,
+              latencyMs,
+              httpStatus: res.status,
+              ...(!httpOk ? { error: `HTTP ${res.status}` } : {}),
+            }),
+          }
+        },
+      )
+
+      if (step.kind === 'done') return step.result
+
+      if (!step.location) {
+        return makeProbeResult('http', url, { httpStatus: step.status, latencyMs: Date.now() - start, error: `HTTP ${step.status}（缺少重定向目标 Location）` })
       }
       if (hop === MAX_REDIRECT_HOPS) {
-        return makeProbeResult('http', url, { httpStatus: res.status, latencyMs: Date.now() - start, error: `HTTP 重定向次数过多（>${MAX_REDIRECT_HOPS} 次）` })
+        return makeProbeResult('http', url, { httpStatus: step.status, latencyMs: Date.now() - start, error: `HTTP 重定向次数过多（>${MAX_REDIRECT_HOPS} 次）` })
       }
       // 先校验重定向目标 SSRF，再扣减子请求预算，确保恶意内网重定向始终明确报告 SSRF 拦截
-      const check = validateHttpUrl(new URL(location, currentUrl).toString())
+      const check = validateHttpUrl(new URL(step.location, currentUrl).toString())
       if (!check.ok) {
-        return makeProbeResult('http', url, { httpStatus: res.status, latencyMs: Date.now() - start, error: `重定向目标被 SSRF 防护拦截：${check.reason}` })
+        return makeProbeResult('http', url, { httpStatus: step.status, latencyMs: Date.now() - start, error: `重定向目标被 SSRF 防护拦截：${check.reason}` })
       }
       if (canSpendExtra && !canSpendExtra()) {
-        return makeProbeResult('http', url, { httpStatus: res.status, latencyMs: Date.now() - start, error: '子请求预算不足，已停止继续跟随重定向' })
+        return makeProbeResult('http', url, { httpStatus: step.status, latencyMs: Date.now() - start, error: '子请求预算不足，已停止继续跟随重定向' })
       }
       currentUrl = check.normalized
     }
 
-    if (!res) return makeProbeResult('http', url, { error: '未收到 HTTP 响应' })
-
-    const latencyMs = Date.now() - start
-    const httpOk = res.status >= 200 && res.status < 300
-    const ct = (res.headers.get('content-type') ?? '').toLowerCase()
-
-    if (httpOk && ct.includes('application/json')) {
-      try {
-        const parsed = JSON.parse(await readBoundedText(res, MAX_HTTP_BODY_BYTES)) as unknown
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          const summary = parseJsonStatusSummary(parsed as Record<string, unknown>)
-          return makeProbeResult('http', url, {
-            online: summary.onlineOverride ?? true,
-            playersOnline: summary.playersOnline,
-            playersMax: summary.playersMax,
-            samplePlayers: summary.samplePlayers,
-            version: summary.version,
-            motd: summary.motd,
-            map: summary.map,
-            latencyMs,
-            httpStatus: res.status,
-          })
-        }
-      } catch {
-        if (signal?.aborted) throw createAbortError(signal.reason)
-      }
-    } else {
-      await cancelBody(res)
-    }
-
-    return makeProbeResult('http', url, {
-      online: httpOk,
-      motd: `HTTP ${res.status}`,
-      latencyMs,
-      httpStatus: res.status,
-      ...(!httpOk ? { error: `HTTP ${res.status}` } : {}),
-    })
+    return makeProbeResult('http', url, { error: '未收到 HTTP 响应' })
   } catch (err) {
     if (signal?.aborted) throw createAbortError(signal.reason)
     return makeProbeResult('http', url, { latencyMs: Date.now() - start, error: err instanceof Error ? err.message : String(err) })
