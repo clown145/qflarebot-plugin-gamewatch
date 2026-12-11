@@ -24,7 +24,7 @@ QFlareBot **游戏雷达**插件：提供 **Steam 现价/史低查询与降价�
 | 指令 | 别名 | 说明 |
 | --- | --- | --- |
 | `/srv <别名\|地址> [bedrock\|steam\|http\|probe]` | `/服`、`/mc` | 立即查询服务器实时在线状态、人数、玩家列表、版本、地图与 MOTD |
-| `/srv 订阅 <别名> <地址> [类型] [events]` | `/服 订阅`、`/srv sub` | 订阅状态与人数变更推送（支持 `--type` / `--events`，如 `/srv sub 我的MC mc.example.com --type mc_java --events status,join`） |
+| `/srv 订阅 <别名> <地址> [类型] [events]` | `/服 订阅`、`/srv sub` | 订阅状态与人数变更推送（示例：`/srv 订阅 我的MC mc.example.com mc_java status,join`） |
 | `/srv 退订 <别名>` | `/服 退订`、`/srv unsub` | 取消指定别名的游戏服监控 |
 | `/srv 列表` | `/服 列表`、`/srv list` | 查看当前会话已订阅的游戏服及最近探测状态 |
 
@@ -54,7 +54,7 @@ QFlareBot **游戏雷达**插件：提供 **Steam 现价/史低查询与降价�
 | `steam_poll_minutes` | `60` | Steam 订阅轮询间隔（15–720 分钟） |
 | `server_poll_minutes` | `5` | 游戏服监控轮询间隔（2–60 分钟） |
 | `max_subs_per_target` | `20` | 单个群/单聊最大订阅数（1–100，Steam 与游戏服各计） |
-| `notify_cooldown_hours` | `24` | Steam 同价提醒冷却时间（1–168 小时；若价格进一步下降会立即提醒） |
+| `notify_cooldown_hours` | `24` | Steam 新促销提醒冷却时间（1–168 小时；同一轮折扣只推一次，若再降价立即提醒，促销结束后冷却期内防止波动刷屏） |
 | `request_timeout_ms` | `6000` | 单次外部 API 请求超时（1500–15000 毫秒） |
 
 ## Agent 工具（`core.tools`）

@@ -254,7 +254,7 @@
       "name": "steam_subscribe",
       "service": "gamewatch",
       "method": "manageSteamSubscription",
-      "description": "管理当前会话的 Steam 降价订阅（新增/更新、退订或列出）。action=add 需提供 query，可选 mode（any_sale/hist_low/target_price）与 targetPrice（元）；action=remove 需提供 query；action=list 返回订阅列表。",
+      "description": "管理当前会话的 Steam 降价订阅（新增/更新、退订或列出）。action=add 需提供 query，可选 country、mode（any_sale/hist_low/target_price）与 targetPrice（元）；action=remove 需提供 query；action=list 返回订阅列表。",
       "permission": "member",
       "sideEffect": "workspace_write",
       "version": 1,
@@ -280,6 +280,17 @@
             "description": "Steam 游戏名或 AppID（action 为 add/remove 时必填）。",
             "minLength": 1,
             "maxLength": 100
+          },
+          "country": {
+            "type": "string",
+            "description": "可选 Steam 商店区域代码，默认取插件配置。",
+            "enum": [
+              "CN",
+              "HK",
+              "TW",
+              "US",
+              "JP"
+            ]
           },
           "mode": {
             "type": "string",

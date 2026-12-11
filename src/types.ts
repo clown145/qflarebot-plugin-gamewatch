@@ -174,7 +174,6 @@ export interface SteamSubscription {
   failCount: number
   paused: boolean
   createdBy: string
-  idempotencyKey: string | null
   createdAt: number
 }
 
@@ -182,7 +181,6 @@ export interface SteamSearchSession {
   id: string
   country: SteamCountry
   query: string
-  ownerId: string
   hits: SteamSearchHit[]
   createdAt: number
 }
@@ -198,12 +196,10 @@ export interface ServerProbeResult {
   version: string | null
   motd: string | null
   map: string | null
-  serverName: string | null
   latencyMs: number | null
   httpStatus: number | null
   note?: string
   error?: string
-  source?: string
 }
 
 export interface ServerStateRecord {
@@ -229,13 +225,11 @@ export interface ServerSubscription {
   address: string
   probeKey: string
   events: ServerEventFlag[]
-  eventsMask: string
   lastAnnouncedOnline: boolean | null
   lastAnnouncedOccupied: boolean | null
   failCount: number
   paused: boolean
   createdBy: string
-  idempotencyKey: string | null
   createdAt: number
 }
 
@@ -250,60 +244,50 @@ export const IDEM_TTL_MS = 24 * 3600_000
 
 /**
  * 单次定时任务子请求预算追踪器：
- * 为 Workers 免费版 50 子请求硬上限预留充足框架余量（默认软预算 32，主动推送上限 8）。
+ * - `tryReserve(cost)` 在发起可选工作前检查并预留额度；
+ * - `charge(cost)` 对已执行工作无条件记账，防止内部计数漂移低估实际子请求数；
+ * - `tryReserveSend(cost)` 同时受推送条数上限与子请求上限双重约束。
  */
 export class SubrequestBudget {
   private used: number
-  readonly limit: number
   private sends = 0
-  readonly maxSends: number
 
-  constructor(limit = MAX_SUBREQUESTS_PER_TICK, maxSends = MAX_PROACTIVE_SENDS_PER_TICK, initialUsed = 0) {
-    this.limit = limit
-    this.maxSends = maxSends
+  constructor(
+    private readonly limit = MAX_SUBREQUESTS_PER_TICK,
+    private readonly maxSends = MAX_PROACTIVE_SENDS_PER_TICK,
+    initialUsed = 0,
+  ) {
     this.used = initialUsed
   }
 
-  get spent(): number {
-    return this.used
-  }
-
-  get sendsUsed(): number {
-    return this.sends
-  }
-
-  get remaining(): number {
-    return Math.max(0, this.limit - this.used)
-  }
-
-  canSpend(cost = 1): boolean {
+  canReserve(cost = 1): boolean {
     return this.used + cost <= this.limit
   }
 
-  spend(cost = 1): boolean {
+  tryReserve(cost = 1): boolean {
     if (this.used + cost > this.limit) return false
     this.used += cost
     return true
   }
 
-  canSendMessage(totalCost = 3): boolean {
-    return this.sends < this.maxSends && this.used + totalCost <= this.limit
+  charge(cost = 1): void {
+    if (cost > 0) this.used += cost
   }
 
-  recordSendMessage(totalCost = 3): void {
+  tryReserveSend(sendCost = 2): boolean {
+    if (this.sends >= this.maxSends || this.used + sendCost > this.limit) return false
     this.sends += 1
-    this.used += totalCost
+    this.used += sendCost
+    return true
   }
 }
 
 export function createAbortError(reason?: unknown): Error {
   if (reason instanceof Error) {
-    if (reason.name !== 'AbortError') {
-      const wrapped = new Error(reason.message || '请求已取消')
-      wrapped.name = 'AbortError'
-      return wrapped
-    }
-    return reason
+    if (reason.name === 'AbortError') return reason
+    const wrapped = new Error(reason.message || '请求已取消')
+    wrapped.name = 'AbortError'
+    return wrapped
   }
   const err = new Error(typeof reason === 'string' && reason.trim() ? reason : '请求已取消或超时')
   err.name = 'AbortError'
@@ -311,39 +295,49 @@ export function createAbortError(reason?: unknown): Error {
 }
 
 export function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) {
-    throw createAbortError(signal.reason)
-  }
+  if (signal?.aborted) throw createAbortError(signal.reason)
 }
 
-const VALID_COUNTRIES: readonly SteamCountry[] = ['CN', 'HK', 'TW', 'US', 'JP']
+export function nonEmptyStr(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null
+}
+
+export function asInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : null
+}
+
+export function asNonNegInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : null
+}
 
 export function clampInt(value: unknown, fallback: number, min: number, max: number): number {
   const num = typeof value === 'number' ? value : Number(value)
-  if (!Number.isFinite(num)) return fallback
-  return Math.min(max, Math.max(min, Math.trunc(num)))
+  return Number.isFinite(num) ? Math.min(max, Math.max(min, Math.trunc(num))) : fallback
+}
+
+const COUNTRY_CURRENCY: Record<SteamCountry, string> = {
+  CN: 'CNY',
+  HK: 'HKD',
+  TW: 'TWD',
+  US: 'USD',
+  JP: 'JPY',
+}
+
+const CURRENCY_PREFIX: Record<string, string> = {
+  CNY: '¥',
+  HKD: 'HK$',
+  TWD: 'NT$',
+  USD: '$',
+  JPY: 'JP¥',
 }
 
 export function normalizeCountry(value: unknown, fallback: SteamCountry = 'CN'): SteamCountry {
-  const up = String(value ?? '')
-    .trim()
-    .toUpperCase()
-  return (VALID_COUNTRIES as readonly string[]).includes(up) ? (up as SteamCountry) : fallback
+  const up = String(value ?? '').trim().toUpperCase()
+  return up in COUNTRY_CURRENCY ? (up as SteamCountry) : fallback
 }
 
 export function countryCurrency(country: SteamCountry): string {
-  switch (country) {
-    case 'CN':
-      return 'CNY'
-    case 'HK':
-      return 'HKD'
-    case 'TW':
-      return 'TWD'
-    case 'US':
-      return 'USD'
-    case 'JP':
-      return 'JPY'
-  }
+  return COUNTRY_CURRENCY[country]
 }
 
 export function formatPriceCents(cents: number | null, currency = 'CNY'): string {
@@ -352,20 +346,8 @@ export function formatPriceCents(cents: number | null, currency = 'CNY'): string
   const code = currency.toUpperCase()
   const amount = cents / 100
   const formatted = Number.isInteger(amount) || code === 'JPY' ? String(Math.round(amount)) : amount.toFixed(2)
-  switch (code) {
-    case 'CNY':
-      return `¥${formatted}`
-    case 'HKD':
-      return `HK$${formatted}`
-    case 'TWD':
-      return `NT$${formatted}`
-    case 'USD':
-      return `$${formatted}`
-    case 'JPY':
-      return `JP¥${formatted}`
-    default:
-      return `${code} ${formatted}`
-  }
+  const prefix = CURRENCY_PREFIX[code]
+  return prefix ? `${prefix}${formatted}` : `${code} ${formatted}`
 }
 
 export function formatDateUtc8(timestampMs: number | null): string | null {
@@ -381,94 +363,78 @@ export function isValidChatScene(scene: Scene | string): scene is ChatScene {
   return scene === 'group' || scene === 'c2c' || scene === 'guild' || scene === 'guild_dm'
 }
 
+const SERVER_TYPE_ALIASES: Record<string, ServerType> = {
+  mc: 'mc_java',
+  java: 'mc_java',
+  je: 'mc_java',
+  mc_java: 'mc_java',
+  mcje: 'mc_java',
+  be: 'mc_bedrock',
+  bedrock: 'mc_bedrock',
+  mc_bedrock: 'mc_bedrock',
+  mcbe: 'mc_bedrock',
+  steam: 'steam',
+  source: 'steam',
+  a2s: 'steam',
+  http: 'http',
+  https: 'http',
+  web: 'http',
+  probe: 'probe',
+  gamedig: 'probe',
+}
+
+const SERVER_TYPE_LABELS: Record<ServerType, string> = {
+  mc_java: 'MC Java',
+  mc_bedrock: 'MC Bedrock',
+  steam: 'Steam',
+  http: 'HTTP',
+  probe: 'Probe',
+}
+
 export function parseServerType(raw: string | undefined): ServerType | null {
-  if (!raw) return null
-  const normalized = raw.trim().toLowerCase()
-  switch (normalized) {
-    case 'mc':
-    case 'java':
-    case 'je':
-    case 'mc_java':
-    case 'mcje':
-      return 'mc_java'
-    case 'be':
-    case 'bedrock':
-    case 'mc_bedrock':
-    case 'mcbe':
-      return 'mc_bedrock'
-    case 'steam':
-    case 'source':
-    case 'a2s':
-      return 'steam'
-    case 'http':
-    case 'https':
-    case 'web':
-      return 'http'
-    case 'probe':
-    case 'gamedig':
-      return 'probe'
-    default:
-      return null
-  }
+  return raw ? (SERVER_TYPE_ALIASES[raw.trim().toLowerCase()] ?? null) : null
 }
 
 export function serverTypeLabel(type: ServerType): string {
-  switch (type) {
-    case 'mc_java':
-      return 'MC Java'
-    case 'mc_bedrock':
-      return 'MC Bedrock'
-    case 'steam':
-      return 'Steam'
-    case 'http':
-      return 'HTTP'
-    case 'probe':
-      return 'Probe'
-  }
+  return SERVER_TYPE_LABELS[type]
 }
 
 const VALID_EVENTS: readonly ServerEventFlag[] = ['status', 'join', 'empty']
+const EVENT_ALIASES: Record<string, readonly ServerEventFlag[]> = {
+  status: ['status'],
+  状态: ['status'],
+  上下线: ['status'],
+  join: ['join'],
+  上线: ['join'],
+  有人: ['join'],
+  empty: ['empty'],
+  空服: ['empty'],
+  下线: ['empty'],
+  all: ['status', 'join', 'empty'],
+  全部: ['status', 'join', 'empty'],
+}
 
-export function normalizeEvents(events: readonly string[] | string | undefined): {
-  ok: true
-  events: ServerEventFlag[]
-  mask: string
-} | { ok: false; invalid: string[] } {
+export function normalizeEvents(events: readonly string[] | string | undefined):
+  | { ok: true; events: ServerEventFlag[] }
+  | { ok: false; invalid: string[] } {
   const rawList =
     events === undefined
       ? ['status', 'join']
-      : typeof events === 'string'
-        ? events
-            .split(/[,，\s]+/)
-            .map((s) => s.trim().toLowerCase())
-            .filter(Boolean)
-        : events.map((s) => s.trim().toLowerCase()).filter(Boolean)
+      : (typeof events === 'string' ? events.split(/[,，\s]+/) : events)
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean)
 
-  if (rawList.length === 0) {
-    return { ok: true, events: ['status', 'join'], mask: 'status,join' }
-  }
+  if (rawList.length === 0) return { ok: true, events: ['status', 'join'] }
 
   const invalid: string[] = []
   const picked = new Set<ServerEventFlag>()
   for (const item of rawList) {
-    if (item === 'status' || item === '状态' || item === '上下线') {
-      picked.add('status')
-    } else if (item === 'join' || item === '上线' || item === '有人') {
-      picked.add('join')
-    } else if (item === 'empty' || item === '空服' || item === '下线') {
-      picked.add('empty')
-    } else if (item === 'all' || item === '全部') {
-      picked.add('status')
-      picked.add('join')
-      picked.add('empty')
-    } else {
-      invalid.push(item)
-    }
+    const mapped = EVENT_ALIASES[item]
+    if (!mapped) invalid.push(item)
+    else for (const flag of mapped) picked.add(flag)
   }
-
   if (invalid.length > 0) return { ok: false, invalid }
-  const ordered = VALID_EVENTS.filter((flag) => picked.has(flag))
-  return { ok: true, events: ordered, mask: ordered.join(',') }
+  return { ok: true, events: VALID_EVENTS.filter((flag) => picked.has(flag)) }
 }
 
 export function parseEventsMask(mask: string): ServerEventFlag[] {
@@ -477,10 +443,7 @@ export function parseEventsMask(mask: string): ServerEventFlag[] {
 }
 
 export function makeProbeKey(serverType: ServerType, normalizedAddress: string): string {
-  if (serverType === 'http') {
-    return `${serverType}:${normalizedAddress}`
-  }
-  return `${serverType}:${normalizedAddress.toLowerCase()}`
+  return `${serverType}:${serverType === 'http' ? normalizedAddress : normalizedAddress.toLowerCase()}`
 }
 
 export function makeSteamSubKey(scene: ChatScene, targetId: string, appid: number): string {
@@ -501,48 +464,8 @@ export function generateShortId(length = 8): string {
   const bytes = new Uint8Array(length)
   crypto.getRandomValues(bytes)
   let out = ''
-  for (const byte of bytes) {
-    out += ID_ALPHABET[byte % ID_ALPHABET.length]
-  }
+  for (const byte of bytes) out += ID_ALPHABET[byte % ID_ALPHABET.length]
   return out
-}
-
-/** 带超时的 fetch 封装，同时传播外部 AbortSignal（如 Agent 工具取消/超时） */
-export async function fetchWithTimeout(
-  url: string,
-  init: RequestInit,
-  timeoutMs: number,
-  externalSignal?: AbortSignal,
-): Promise<Response> {
-  throwIfAborted(externalSignal)
-
-  const safeTimeout = clampInt(timeoutMs, DEFAULT_CONFIG.request_timeout_ms, 1500, 15000)
-  const controller = new AbortController()
-  let timedOut = false
-  const timer = setTimeout(() => {
-    timedOut = true
-    controller.abort(new Error(`请求超时（>${safeTimeout}ms）`))
-  }, safeTimeout)
-
-  const onExternalAbort = () => {
-    controller.abort(createAbortError(externalSignal?.reason))
-  }
-  externalSignal?.addEventListener('abort', onExternalAbort, { once: true })
-
-  try {
-    return await fetch(url, { ...init, signal: controller.signal })
-  } catch (err) {
-    if (externalSignal?.aborted) {
-      throw createAbortError(externalSignal.reason)
-    }
-    if (timedOut) {
-      throw new Error(`请求超时（>${safeTimeout}ms）`)
-    }
-    throw err
-  } finally {
-    clearTimeout(timer)
-    externalSignal?.removeEventListener('abort', onExternalAbort)
-  }
 }
 
 /** 限制并发执行异步任务，避免触及 Workers 同时 6 连接上限 */
