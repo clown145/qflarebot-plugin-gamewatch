@@ -8,6 +8,7 @@ export type ChatScene = 'group' | 'c2c' | 'guild' | 'guild_dm'
 
 export interface Config {
   steam_country: SteamCountry
+  steam_proxy_url: string
   itad_api_key: string
   steam_web_api_key: string
   custom_probe_url: string
@@ -21,6 +22,7 @@ export interface Config {
 
 export const DEFAULT_CONFIG: Config = {
   steam_country: 'CN',
+  steam_proxy_url: '',
   itad_api_key: '',
   steam_web_api_key: '',
   custom_probe_url: '',
@@ -41,6 +43,13 @@ export const CONFIG_SCHEMA: JsonSchema = {
       description: '查询和订阅 Steam 价格时使用的商店国家/地区代码。',
       enum: ['CN', 'HK', 'TW', 'US', 'JP'],
       default: DEFAULT_CONFIG.steam_country,
+    },
+    steam_proxy_url: {
+      type: 'string',
+      title: 'Steam API 反向代理地址',
+      description:
+        '选填，留空默认直连 Steam 官方 API 网关（`api.steampowered.com`）。若特定 Cloudflare 节点仍被拦截，可填写公网 `http(s)://` 代理模板（支持 `{url}` 占位符，或自动追加 `?url=` 参数）。',
+      default: DEFAULT_CONFIG.steam_proxy_url,
     },
     itad_api_key: {
       type: 'string',

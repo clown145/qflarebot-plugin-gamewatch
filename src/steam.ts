@@ -1,6 +1,7 @@
 import type { PluginContext } from '@qqbot/sdk'
 import { formatSteamAlertMessage } from './cards.js'
 import { fetchJson, sendAlertBatch } from './http.js'
+import { validateHttpUrl } from './ssrf.js'
 import {
   applySteamSubUpdates,
   getSteamGameCache,
@@ -30,11 +31,37 @@ import {
   type SteamSubscription,
 } from './types.js'
 
+const STEAM_SUGGEST_URL = 'https://api.steampowered.com/IStoreQueryService/SearchSuggestions/v1/'
+const STEAM_BROWSE_ITEMS_URL = 'https://api.steampowered.com/IStoreBrowseService/GetItems/v1/'
 const STEAM_STORE_SEARCH_URL = 'https://store.steampowered.com/api/storesearch/'
 const STEAM_APP_DETAILS_URL = 'https://store.steampowered.com/api/appdetails'
+
+const ITAD_SEARCH_URL = 'https://api.isthereanydeal.com/games/search/v1'
 const ITAD_LOOKUP_URL = 'https://api.isthereanydeal.com/lookup/id/shop/61/v1'
+const ITAD_REVERSE_LOOKUP_URL = 'https://api.isthereanydeal.com/lookup/shop/61/id/v1'
 const ITAD_STORELOW_URL = 'https://api.isthereanydeal.com/games/storelow/v2'
+const ITAD_PRICES_URL = 'https://api.isthereanydeal.com/games/prices/v3'
 const STEAM_SHOP_ID = 61
+
+const STEAM_HEADERS: Record<string, string> = {
+  'user-agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
+  accept: 'application/json, text/plain, */*',
+  'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
+}
+
+interface RawStoreBrowseItem {
+  id?: unknown
+  appid?: unknown
+  success?: unknown
+  name?: unknown
+  is_free?: unknown
+  best_purchase_option?: {
+    final_price_in_cents?: unknown
+    original_price_in_cents?: unknown
+    discount_pct?: unknown
+  } | null
+}
 
 interface RawPriceOverview {
   currency?: unknown
@@ -48,14 +75,145 @@ interface RawAppDetailsEntry {
   data?: { name?: unknown; is_free?: unknown; price_overview?: RawPriceOverview } | unknown[]
 }
 
+interface SteamAppDetail {
+  name: string
+  isFree: boolean
+  priceCents: number | null
+  originalCents: number | null
+  discountPct: number
+  currency: string
+}
+
+interface SteamBatchPrice {
+  priceCents: number | null
+  originalCents: number | null
+  discountPct: number
+  currency: string
+  storeLowCents?: number | null
+}
+
 interface ItadStoreLowEntry {
   histLowCents: number
   histLowAt: number | null
   currency: string
 }
 
+interface ItadLivePriceEntry {
+  priceCents: number
+  originalCents: number
+  discountPct: number
+  currency: string
+  storeLowCents: number | null
+}
+
+export type SteamErrorCode = 'UPSTREAM_ERROR' | 'NOT_FOUND' | 'SSRF_OR_INVALID_ADDRESS'
+
+function parseCentValue(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0 ? value : null
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!/^\d+$/.test(trimmed)) return null
+    const n = Number(trimmed)
+    return Number.isSafeInteger(n) && n >= 0 ? n : null
+  }
+  return null
+}
+
+/** 复用解析 `api.steampowered.com` 的 `SearchSuggestions/v1` 与 `GetItems/v1` 返回条目 */
+function parseStoreBrowseItem(
+  item: RawStoreBrowseItem,
+  country: SteamCountry,
+  requireName = false,
+): SteamSearchHit | null {
+  const appid = asInt(item.appid) ?? asInt(item.id)
+  if (!appid || appid <= 0) return null
+  if (item.success !== undefined && item.success !== 1) return null
+  const rawName = nonEmptyStr(item.name)
+  if (requireName && !rawName) return null
+
+  const opt = item.best_purchase_option
+  const finalCents = opt ? parseCentValue(opt.final_price_in_cents) : null
+  const origRaw = opt ? parseCentValue(opt.original_price_in_cents) : null
+  const isFree = item.is_free === true && (finalCents === null || finalCents === 0)
+  const priceCents = isFree ? 0 : finalCents
+  const originalCents = isFree ? 0 : (origRaw ?? finalCents)
+  const rawDisc = asInt(opt?.discount_pct)
+  const discountPct = isFree
+    ? 0
+    : rawDisc !== null && rawDisc >= 0 && rawDisc <= 100
+      ? rawDisc
+      : originalCents !== null && priceCents !== null && originalCents > 0 && priceCents < originalCents
+        ? Math.round(((originalCents - priceCents) / originalCents) * 100)
+        : 0
+
+  return {
+    appid,
+    name: rawName ?? `App ${appid}`,
+    priceCents,
+    originalCents,
+    discountPct,
+    currency: countryCurrency(country),
+    isFree,
+  }
+}
+
+/** 校验并构造 Steam 代理地址（支持 `{url}` 占位符或自动追加 `?url=`；严格 SSRF 校验且禁止 `{url}` 注入主机名） */
+export function applySteamProxy(
+  targetUrl: string,
+  proxyTemplate: string,
+): { ok: true; url: string; proxied: boolean } | { ok: false; error: string } {
+  const clean = proxyTemplate.trim()
+  if (!clean) return { ok: true, url: targetUrl, proxied: false }
+
+  const encoded = encodeURIComponent(targetUrl)
+  if (clean.includes('{url}')) {
+    const baseCheck = validateHttpUrl(clean.replace(/\{url\}/g, 'placeholder'))
+    if (!baseCheck.ok) return { ok: false, error: `Steam 代理地址无效：${baseCheck.reason}` }
+    const finalCheck = validateHttpUrl(clean.replace(/\{url\}/g, encoded))
+    if (!finalCheck.ok) return { ok: false, error: `Steam 代理地址无效：${finalCheck.reason}` }
+    if (finalCheck.hostname !== baseCheck.hostname) {
+      return { ok: false, error: 'Steam 代理地址无效：{url} 占位符不能出现在主机名中' }
+    }
+    return { ok: true, url: finalCheck.normalized, proxied: true }
+  }
+
+  const check = validateHttpUrl(clean)
+  if (!check.ok) return { ok: false, error: `Steam 代理地址无效：${check.reason}` }
+  const sep = check.normalized.includes('?') ? '&' : '?'
+  return { ok: true, url: `${check.normalized}${sep}url=${encoded}`, proxied: true }
+}
+
+async function steamFetchJson<T>(
+  targetUrl: string,
+  options: { timeoutMs: number; steamProxyUrl?: string; signal?: AbortSignal; label: string },
+): Promise<
+  | { ok: true; data: T }
+  | { ok: false; error: string; errorCode: 'UPSTREAM_ERROR' | 'SSRF_OR_INVALID_ADDRESS' }
+> {
+  const resolved = applySteamProxy(targetUrl, options.steamProxyUrl ?? '')
+  if (!resolved.ok) return { ok: false, error: resolved.error, errorCode: 'SSRF_OR_INVALID_ADDRESS' }
+
+  const res = await fetchJson<T>(resolved.url, {
+    headers: STEAM_HEADERS,
+    // 走自定义代理时禁用自动跟随重定向，避免代理返回 3xx 重定向至内网造成 SSRF
+    ...(resolved.proxied ? { redirect: 'manual' } : {}),
+    timeoutMs: options.timeoutMs,
+    signal: options.signal,
+    label: options.label,
+  })
+  if (res.ok) return { ok: true, data: res.data }
+  if (resolved.proxied && res.status !== null && res.status >= 300 && res.status < 400) {
+    return {
+      ok: false,
+      error: `Steam 代理返回重定向（HTTP ${res.status}），已由 SSRF 防护拒绝跟随`,
+      errorCode: 'SSRF_OR_INVALID_ADDRESS',
+    }
+  }
+  return { ok: false, error: res.error, errorCode: 'UPSTREAM_ERROR' }
+}
+
 /**
- * 解析 ITAD 价格为与 Steam `appdetails` 一致的「100× 主货币单位」整数：
+ * 解析 ITAD 价格为与 Steam `appdetails` / `GetItems` 一致的「100× 主货币单位」整数：
  * 优先取 `Math.round(amount * 100)`，保证 JPY 等零小数货币（¥9,020 -> 902000）与 Steam 官服单位一致。
  */
 function parseItadPriceCents(obj: unknown): { cents: number | null; currency: string | null } {
@@ -81,7 +239,9 @@ function parseTimestampMs(value: unknown): number | null {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null
 }
 
-function computeHistLowStatus(game: Pick<SteamGameRecord, 'priceCents' | 'originalCents' | 'discountPct' | 'histLowCents'>): HistLowStatus {
+function computeHistLowStatus(
+  game: Pick<SteamGameRecord, 'priceCents' | 'originalCents' | 'discountPct' | 'histLowCents'>,
+): HistLowStatus {
   const { priceCents, originalCents, discountPct, histLowCents } = game
   if (priceCents === null || histLowCents === null || histLowCents <= 0) return 'unknown'
   if (priceCents === 0 && discountPct < 100) return 'unknown'
@@ -151,104 +311,7 @@ function buildSteamGameRecord(params: {
   }
 }
 
-export async function searchSteamStore(
-  term: string,
-  country: SteamCountry,
-  timeoutMs: number,
-  signal?: AbortSignal,
-): Promise<{ hits: SteamSearchHit[]; error?: string }> {
-  const url = `${STEAM_STORE_SEARCH_URL}?term=${encodeURIComponent(term)}&l=schinese&cc=${encodeURIComponent(country)}`
-  const res = await fetchJson<{ items?: Array<{ id?: unknown; name?: unknown; price?: RawPriceOverview | null }> }>(url, {
-    timeoutMs,
-    signal,
-    label: 'Steam 搜索接口返回',
-  })
-  if (!res.ok) return { hits: [], error: res.error }
-
-  const defaultCur = countryCurrency(country)
-  const hits: SteamSearchHit[] = []
-  for (const item of Array.isArray(res.data.items) ? res.data.items : []) {
-    const appid = asInt(item.id)
-    const name = nonEmptyStr(item.name)
-    if (!appid || appid <= 0 || !name) continue
-    const initial = item.price ? asInt(item.price.initial) : null
-    const final = item.price ? asInt(item.price.final) : null
-    const currency = nonEmptyStr(item.price?.currency)?.toUpperCase() ?? defaultCur
-    const discountPct = initial !== null && final !== null && initial > 0 && final < initial ? Math.round(((initial - final) / initial) * 100) : 0
-    hits.push({ appid, name, priceCents: final, originalCents: initial, discountPct, currency, isFree: final === 0 && initial === 0 })
-  }
-  return { hits }
-}
-
-async function fetchSteamSingleApp(
-  appid: number,
-  country: SteamCountry,
-  timeoutMs: number,
-  signal?: AbortSignal,
-): Promise<{
-  detail: { name: string; isFree: boolean; priceCents: number | null; originalCents: number | null; discountPct: number; currency: string } | null
-  error?: string
-}> {
-  const url = `${STEAM_APP_DETAILS_URL}?appids=${appid}&cc=${encodeURIComponent(country)}&l=schinese`
-  const res = await fetchJson<Record<string, RawAppDetailsEntry>>(url, { timeoutMs, signal, label: 'Steam 详情接口返回' })
-  if (!res.ok) return { detail: null, error: res.error }
-
-  const entry = res.data[String(appid)]
-  if (!entry || entry.success !== true || !entry.data || Array.isArray(entry.data)) return { detail: null }
-
-  const name = nonEmptyStr(entry.data.name) ?? `App ${appid}`
-  const isFree = entry.data.is_free === true
-  const po = entry.data.price_overview
-  const defaultCur = countryCurrency(country)
-  if (po && typeof po === 'object') {
-    return {
-      detail: {
-        name,
-        isFree: false,
-        priceCents: asInt(po.final),
-        originalCents: asInt(po.initial),
-        discountPct: asInt(po.discount_percent) ?? 0,
-        currency: nonEmptyStr(po.currency)?.toUpperCase() ?? defaultCur,
-      },
-    }
-  }
-  return { detail: { name, isFree, priceCents: isFree ? 0 : null, originalCents: isFree ? 0 : null, discountPct: 0, currency: defaultCur } }
-}
-
-async function fetchSteamBatchPrices(
-  appids: readonly number[],
-  country: SteamCountry,
-  timeoutMs: number,
-  signal?: AbortSignal,
-): Promise<{
-  prices: Map<number, { priceCents: number | null; originalCents: number | null; discountPct: number; currency: string }>
-  error?: string
-}> {
-  const prices = new Map<number, { priceCents: number | null; originalCents: number | null; discountPct: number; currency: string }>()
-  if (appids.length === 0) return { prices }
-
-  const url = `${STEAM_APP_DETAILS_URL}?appids=${appids.join(',')}&cc=${encodeURIComponent(country)}&l=schinese&filters=price_overview`
-  const res = await fetchJson<Record<string, RawAppDetailsEntry>>(url, { timeoutMs, signal, label: 'Steam 批量价格接口返回' })
-  if (!res.ok) return { prices, error: res.error }
-
-  const defaultCur = countryCurrency(country)
-  for (const appid of appids) {
-    const entry = res.data[String(appid)]
-    if (!entry || entry.success !== true) continue
-    const po = entry.data && !Array.isArray(entry.data) ? entry.data.price_overview : undefined
-    if (!po || typeof po !== 'object') {
-      prices.set(appid, { priceCents: null, originalCents: null, discountPct: 0, currency: defaultCur })
-    } else {
-      prices.set(appid, {
-        priceCents: asInt(po.final),
-        originalCents: asInt(po.initial),
-        discountPct: asInt(po.discount_percent) ?? 0,
-        currency: nonEmptyStr(po.currency)?.toUpperCase() ?? defaultCur,
-      })
-    }
-  }
-  return { prices }
-}
+// ---------- ITAD Helpers (Direct to api.isthereanydeal.com, never proxied) ----------
 
 async function lookupItadIds(
   appids: readonly number[],
@@ -273,7 +336,6 @@ async function lookupItadIds(
   return { ids }
 }
 
-/** 调用 ITAD `POST /games/storelow/v2?shops=61` 获取精确的 Steam 单商店历史最低价 */
 async function fetchItadStoreLow(
   itadIds: readonly string[],
   apiKey: string,
@@ -309,6 +371,421 @@ async function fetchItadStoreLow(
   return { entries }
 }
 
+/** 第三级兜底：通过 ITAD `POST /games/prices/v3?shops=61` 获取 Steam 现价与折扣（严格校验币种一致） */
+async function fetchItadPrices(
+  itadIds: readonly string[],
+  apiKey: string,
+  country: SteamCountry,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<{ entries: Map<string, ItadLivePriceEntry>; error?: string }> {
+  const entries = new Map<string, ItadLivePriceEntry>()
+  if (itadIds.length === 0 || !apiKey.trim()) return { entries }
+
+  const expectedCur = countryCurrency(country)
+  const url = `${ITAD_PRICES_URL}?key=${encodeURIComponent(apiKey.trim())}&country=${encodeURIComponent(country)}&shops=${STEAM_SHOP_ID}`
+  const res = await fetchJson<unknown>(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(itadIds),
+    timeoutMs,
+    signal,
+    label: 'ITAD 现价接口返回',
+  })
+  if (!res.ok) return { entries, error: res.error }
+
+  for (const rawItem of Array.isArray(res.data) ? res.data : []) {
+    if (!rawItem || typeof rawItem !== 'object') continue
+    const item = rawItem as {
+      id?: unknown
+      deals?: Array<{ shop?: { id?: unknown } | null; price?: unknown; regular?: unknown; cut?: unknown; storeLow?: unknown }>
+    }
+    const id = nonEmptyStr(item.id)
+    if (!id || !Array.isArray(item.deals)) continue
+    const steamDeal = item.deals.find((d) => d?.shop?.id === STEAM_SHOP_ID)
+    if (!steamDeal) continue
+
+    const cur = parseItadPriceCents(steamDeal.price)
+    if (cur.cents === null || !cur.currency || cur.currency !== expectedCur) continue
+    const reg = parseItadPriceCents(steamDeal.regular)
+    const originalCents = reg.cents !== null && reg.currency === expectedCur ? reg.cents : cur.cents
+    const low = parseItadPriceCents(steamDeal.storeLow)
+    const storeLowCents = low.cents !== null && low.cents > 0 && low.currency === expectedCur ? low.cents : null
+    const discountPct =
+      asInt(steamDeal.cut) ??
+      (originalCents > 0 && cur.cents < originalCents ? Math.round(((originalCents - cur.cents) / originalCents) * 100) : 0)
+
+    entries.set(id, { priceCents: cur.cents, originalCents, discountPct, currency: expectedCur, storeLowCents })
+  }
+  return { entries }
+}
+
+async function searchViaItad(
+  term: string,
+  apiKey: string,
+  country: SteamCountry,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<{ hits: SteamSearchHit[]; error?: string }> {
+  const searchUrl = `${ITAD_SEARCH_URL}?key=${encodeURIComponent(apiKey.trim())}&title=${encodeURIComponent(term)}&results=10`
+  const searchRes = await fetchJson<unknown>(searchUrl, { timeoutMs, signal, label: 'ITAD 搜索接口返回' })
+  if (!searchRes.ok) return { hits: [], error: searchRes.error }
+
+  const candidates: Array<{ id: string; title: string }> = []
+  for (const raw of Array.isArray(searchRes.data) ? searchRes.data : []) {
+    if (!raw || typeof raw !== 'object') continue
+    const id = nonEmptyStr((raw as { id?: unknown }).id)
+    const title = nonEmptyStr((raw as { title?: unknown }).title)
+    if (id && title) candidates.push({ id, title })
+  }
+  if (candidates.length === 0) return { hits: [] }
+
+  const mapRes = await fetchJson<Record<string, unknown>>(ITAD_REVERSE_LOOKUP_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(candidates.map((c) => c.id)),
+    timeoutMs,
+    signal,
+    label: 'ITAD Steam 映射接口返回',
+  })
+  if (!mapRes.ok) return { hits: [], error: mapRes.error }
+
+  const mapped: Array<{ itadId: string; appid: number; title: string }> = []
+  for (const item of candidates) {
+    const shopIds = mapRes.data[item.id]
+    if (!Array.isArray(shopIds)) continue
+    for (const sid of shopIds) {
+      const m = typeof sid === 'string' ? sid.match(/^app\/(\d+)$/) : null
+      if (!m) continue
+      const appid = Number(m[1])
+      if (Number.isSafeInteger(appid) && appid > 0) {
+        mapped.push({ itadId: item.id, appid, title: item.title })
+        break
+      }
+    }
+  }
+  if (mapped.length === 0) return { hits: [] }
+
+  // 最佳努力批量补齐现价，即使 prices/v3 失败也照常返回候选列表
+  const pricesRes = await fetchItadPrices(mapped.map((m) => m.itadId), apiKey, country, timeoutMs, signal)
+  const defaultCur = countryCurrency(country)
+  return {
+    hits: mapped.map((m) => {
+      const p = pricesRes.entries.get(m.itadId)
+      return {
+        appid: m.appid,
+        name: m.title,
+        priceCents: p?.priceCents ?? null,
+        originalCents: p?.originalCents ?? null,
+        discountPct: p?.discountPct ?? 0,
+        currency: p?.currency ?? defaultCur,
+        isFree: false,
+      }
+    }),
+  }
+}
+
+// ---------- Tier 1 / Tier 2 / Tier 3 Steam Search & Price Queries ----------
+
+/** 三级容灾 Steam 搜索：1) api.steampowered.com 2) store.steampowered.com 3) ITAD（若已配置 Key） */
+export async function searchSteamStore(
+  term: string,
+  country: SteamCountry,
+  timeoutMs: number,
+  options: { itadApiKey?: string; steamProxyUrl?: string; signal?: AbortSignal } = {},
+): Promise<{ hits: SteamSearchHit[]; error?: string; errorCode?: SteamErrorCode }> {
+  const { signal, steamProxyUrl } = options
+  throwIfAborted(signal)
+
+  // Tier 1: 官方 Web API 网关（免 Key，绕开 store.steampowered.com 对 CF 节点的 403 拦截）
+  const suggestInput = JSON.stringify({
+    context: { language: 'schinese', country_code: country },
+    search_term: term,
+    max_results: 10,
+    data_request: {},
+    filters: { type_filters: { include_games: true, include_dlc: true } },
+  })
+  const tier1 = await steamFetchJson<{ response?: { store_items?: RawStoreBrowseItem[] } }>(
+    `${STEAM_SUGGEST_URL}?input_json=${encodeURIComponent(suggestInput)}`,
+    { timeoutMs, steamProxyUrl, signal, label: 'Steam 搜索网关返回' },
+  )
+  if (tier1.ok && tier1.data && typeof tier1.data.response === 'object' && tier1.data.response !== null) {
+    const items = Array.isArray(tier1.data.response.store_items) ? tier1.data.response.store_items : []
+    const hits = items
+      .map((item) => parseStoreBrowseItem(item, country, true))
+      .filter((hit): hit is SteamSearchHit => hit !== null)
+    return { hits }
+  }
+  if (!tier1.ok && tier1.errorCode === 'SSRF_OR_INVALID_ADDRESS') {
+    return { hits: [], error: tier1.error, errorCode: tier1.errorCode }
+  }
+  const tier1Err = tier1.ok ? 'Steam 搜索网关返回格式异常' : tier1.error
+
+  // Tier 2: 传统商店搜索接口（携带标准浏览器请求头）
+  throwIfAborted(signal)
+  const tier2 = await steamFetchJson<{ items?: Array<{ id?: unknown; name?: unknown; price?: RawPriceOverview | null }> }>(
+    `${STEAM_STORE_SEARCH_URL}?term=${encodeURIComponent(term)}&l=schinese&cc=${encodeURIComponent(country)}`,
+    { timeoutMs, steamProxyUrl, signal, label: 'Steam 商店搜索接口返回' },
+  )
+  if (tier2.ok && Array.isArray(tier2.data?.items)) {
+    const defaultCur = countryCurrency(country)
+    const hits: SteamSearchHit[] = []
+    for (const item of tier2.data.items) {
+      const appid = asInt(item.id)
+      const name = nonEmptyStr(item.name)
+      if (!appid || appid <= 0 || !name) continue
+      const initial = item.price ? asInt(item.price.initial) : null
+      const final = item.price ? asInt(item.price.final) : null
+      const currency = nonEmptyStr(item.price?.currency)?.toUpperCase() ?? defaultCur
+      const discountPct =
+        initial !== null && final !== null && initial > 0 && final < initial
+          ? Math.round(((initial - final) / initial) * 100)
+          : 0
+      hits.push({ appid, name, priceCents: final, originalCents: initial, discountPct, currency, isFree: final === 0 && initial === 0 })
+    }
+    return { hits }
+  }
+  if (!tier2.ok && tier2.errorCode === 'SSRF_OR_INVALID_ADDRESS') {
+    return { hits: [], error: tier2.error, errorCode: tier2.errorCode }
+  }
+  const tier2Err = tier2.ok ? 'Steam 商店搜索接口返回格式异常' : tier2.error
+
+  // Tier 3: ITAD 搜索 + Steam 映射（仅前两级均上游报错且配置了 ITAD Key 时启用）
+  const itadKey = (options.itadApiKey ?? '').trim()
+  if (itadKey) {
+    throwIfAborted(signal)
+    const tier3 = await searchViaItad(term, itadKey, country, timeoutMs, signal)
+    if (!tier3.error) return { hits: tier3.hits }
+  }
+
+  return { hits: [], error: `${tier1Err}；备用源：${tier2Err}`, errorCode: 'UPSTREAM_ERROR' }
+}
+
+async function fetchSteamSingleApp(
+  appid: number,
+  country: SteamCountry,
+  timeoutMs: number,
+  options: {
+    steamProxyUrl?: string
+    itadApiKey?: string
+    cachedItadId?: string | null
+    fallbackName?: string
+    signal?: AbortSignal
+  } = {},
+): Promise<
+  | { detail: SteamAppDetail; resolvedItadId?: string; fallbackStoreLowCents?: number | null }
+  | { detail: null; error: string; errorCode: SteamErrorCode }
+> {
+  const { signal, steamProxyUrl } = options
+  throwIfAborted(signal)
+
+  // Tier 1: api.steampowered.com IStoreBrowseService/GetItems/v1
+  const browseInput = JSON.stringify({
+    ids: [{ appid }],
+    context: { language: 'schinese', country_code: country },
+    data_request: {},
+  })
+  const tier1 = await steamFetchJson<{ response?: { store_items?: RawStoreBrowseItem[] } }>(
+    `${STEAM_BROWSE_ITEMS_URL}?input_json=${encodeURIComponent(browseInput)}`,
+    { timeoutMs, steamProxyUrl, signal, label: 'Steam 详情网关返回' },
+  )
+  if (tier1.ok && tier1.data && typeof tier1.data.response === 'object' && tier1.data.response !== null) {
+    const items = Array.isArray(tier1.data.response.store_items) ? tier1.data.response.store_items : []
+    const matched = items.find((it) => (asInt(it.appid) ?? asInt(it.id)) === appid)
+    const parsed = matched ? parseStoreBrowseItem(matched, country) : null
+    if (!parsed) {
+      return { detail: null, error: `未找到 Steam AppID ${appid}（可能不存在或当前区域不可见）`, errorCode: 'NOT_FOUND' }
+    }
+    return { detail: parsed }
+  }
+  if (!tier1.ok && tier1.errorCode === 'SSRF_OR_INVALID_ADDRESS') {
+    return { detail: null, error: tier1.error, errorCode: tier1.errorCode }
+  }
+  const tier1Err = tier1.ok ? 'Steam 详情网关返回格式异常' : tier1.error
+
+  // Tier 2: store.steampowered.com/api/appdetails
+  throwIfAborted(signal)
+  const tier2 = await steamFetchJson<Record<string, RawAppDetailsEntry>>(
+    `${STEAM_APP_DETAILS_URL}?appids=${appid}&cc=${encodeURIComponent(country)}&l=schinese`,
+    { timeoutMs, steamProxyUrl, signal, label: 'Steam 详情接口返回' },
+  )
+  if (tier2.ok && tier2.data && typeof tier2.data === 'object' && !Array.isArray(tier2.data)) {
+    const entry = tier2.data[String(appid)]
+    if (!entry || entry.success !== true || !entry.data || Array.isArray(entry.data)) {
+      return { detail: null, error: `未找到 Steam AppID ${appid}（可能不存在或当前区域不可见）`, errorCode: 'NOT_FOUND' }
+    }
+    const name = nonEmptyStr(entry.data.name) ?? `App ${appid}`
+    const isFree = entry.data.is_free === true
+    const po = entry.data.price_overview
+    const defaultCur = countryCurrency(country)
+    if (po && typeof po === 'object') {
+      return {
+        detail: {
+          name,
+          isFree: false,
+          priceCents: asInt(po.final),
+          originalCents: asInt(po.initial),
+          discountPct: asInt(po.discount_percent) ?? 0,
+          currency: nonEmptyStr(po.currency)?.toUpperCase() ?? defaultCur,
+        },
+      }
+    }
+    return {
+      detail: { name, isFree, priceCents: isFree ? 0 : null, originalCents: isFree ? 0 : null, discountPct: 0, currency: defaultCur },
+    }
+  }
+  if (!tier2.ok && tier2.errorCode === 'SSRF_OR_INVALID_ADDRESS') {
+    return { detail: null, error: tier2.error, errorCode: tier2.errorCode }
+  }
+  const tier2Err = tier2.ok ? 'Steam 详情接口返回格式异常' : tier2.error
+
+  // Tier 3: ITAD prices/v3 兜底（仅前两级均上游报错且配置了 ITAD Key 时启用）
+  const itadKey = (options.itadApiKey ?? '').trim()
+  if (itadKey) {
+    throwIfAborted(signal)
+    let itadId = options.cachedItadId ?? null
+    if (!itadId) {
+      const lookup = await lookupItadIds([appid], timeoutMs, signal)
+      itadId = lookup.ids.get(appid) ?? null
+    }
+    if (itadId) {
+      const pricesRes = await fetchItadPrices([itadId], itadKey, country, timeoutMs, signal)
+      const hit = pricesRes.entries.get(itadId)
+      if (hit) {
+        return {
+          detail: {
+            name: options.fallbackName || `App ${appid}`,
+            isFree: false,
+            priceCents: hit.priceCents,
+            originalCents: hit.originalCents,
+            discountPct: hit.discountPct,
+            currency: hit.currency,
+          },
+          resolvedItadId: itadId,
+          fallbackStoreLowCents: hit.storeLowCents,
+        }
+      }
+    }
+  }
+
+  return { detail: null, error: `${tier1Err}；备用源：${tier2Err}`, errorCode: 'UPSTREAM_ERROR' }
+}
+
+async function fetchSteamBatchPrices(
+  appids: readonly number[],
+  country: SteamCountry,
+  timeoutMs: number,
+  options: {
+    steamProxyUrl?: string
+    itadApiKey?: string
+    itadIdByApp: Map<number, string>
+    budget: SubrequestBudget
+    reserveForUpsert: number
+  },
+): Promise<{ prices: Map<number, SteamBatchPrice>; error?: string; errorCode?: SteamErrorCode }> {
+  const prices = new Map<number, SteamBatchPrice>()
+  if (appids.length === 0) return { prices }
+
+  const { steamProxyUrl, budget, reserveForUpsert } = options
+
+  // Tier 1: api.steampowered.com IStoreBrowseService/GetItems/v1（1 次批量请求查最多 50 款）
+  const browseInput = JSON.stringify({
+    ids: appids.map((appid) => ({ appid })),
+    context: { language: 'schinese', country_code: country },
+    data_request: {},
+  })
+  budget.charge(1)
+  const tier1 = await steamFetchJson<{ response?: { store_items?: RawStoreBrowseItem[] } }>(
+    `${STEAM_BROWSE_ITEMS_URL}?input_json=${encodeURIComponent(browseInput)}`,
+    { timeoutMs, steamProxyUrl, label: 'Steam 批量网关返回' },
+  )
+  if (tier1.ok && tier1.data && typeof tier1.data.response === 'object' && tier1.data.response !== null) {
+    const items = Array.isArray(tier1.data.response.store_items) ? tier1.data.response.store_items : []
+    for (const raw of items) {
+      const parsed = parseStoreBrowseItem(raw, country)
+      if (parsed) {
+        prices.set(parsed.appid, {
+          priceCents: parsed.priceCents,
+          originalCents: parsed.originalCents,
+          discountPct: parsed.discountPct,
+          currency: parsed.currency,
+        })
+      }
+    }
+    return { prices }
+  }
+  if (!tier1.ok && tier1.errorCode === 'SSRF_OR_INVALID_ADDRESS') {
+    return { prices, error: tier1.error, errorCode: tier1.errorCode }
+  }
+  const tier1Err = tier1.ok ? 'Steam 批量网关返回格式异常' : tier1.error
+
+  // Tier 2: store.steampowered.com/api/appdetails?filters=price_overview（受预算保护）
+  if (budget.canReserve(1 + reserveForUpsert)) {
+    budget.charge(1)
+    const tier2 = await steamFetchJson<Record<string, RawAppDetailsEntry>>(
+      `${STEAM_APP_DETAILS_URL}?appids=${appids.join(',')}&cc=${encodeURIComponent(country)}&l=schinese&filters=price_overview`,
+      { timeoutMs, steamProxyUrl, label: 'Steam 批量价格接口返回' },
+    )
+    if (tier2.ok && tier2.data && typeof tier2.data === 'object' && !Array.isArray(tier2.data)) {
+      const defaultCur = countryCurrency(country)
+      for (const appid of appids) {
+        const entry = tier2.data[String(appid)]
+        if (!entry || entry.success !== true) continue
+        const po = entry.data && !Array.isArray(entry.data) ? entry.data.price_overview : undefined
+        prices.set(
+          appid,
+          !po || typeof po !== 'object'
+            ? { priceCents: null, originalCents: null, discountPct: 0, currency: defaultCur }
+            : {
+                priceCents: asInt(po.final),
+                originalCents: asInt(po.initial),
+                discountPct: asInt(po.discount_percent) ?? 0,
+                currency: nonEmptyStr(po.currency)?.toUpperCase() ?? defaultCur,
+              },
+        )
+      }
+      return { prices }
+    }
+    if (!tier2.ok && tier2.errorCode === 'SSRF_OR_INVALID_ADDRESS') {
+      return { prices, error: tier2.error, errorCode: tier2.errorCode }
+    }
+  }
+
+  // Tier 3: ITAD prices/v3 兜底（受预算保护）
+  const itadKey = (options.itadApiKey ?? '').trim()
+  if (itadKey && budget.canReserve(1 + reserveForUpsert)) {
+    const missing = appids.filter((id) => !options.itadIdByApp.has(id))
+    if (missing.length > 0 && budget.canReserve(2 + reserveForUpsert)) {
+      budget.charge(1)
+      const lookup = await lookupItadIds(missing, timeoutMs)
+      for (const [appid, itadId] of lookup.ids) options.itadIdByApp.set(appid, itadId)
+    }
+    const targetItadIds = appids.map((id) => options.itadIdByApp.get(id)).filter((id): id is string => Boolean(id))
+    if (targetItadIds.length > 0 && budget.canReserve(1 + reserveForUpsert)) {
+      budget.charge(1)
+      const itadRes = await fetchItadPrices(targetItadIds, itadKey, country, timeoutMs)
+      if (!itadRes.error) {
+        for (const appid of appids) {
+          const itadId = options.itadIdByApp.get(appid)
+          const hit = itadId ? itadRes.entries.get(itadId) : undefined
+          if (hit) {
+            prices.set(appid, {
+              priceCents: hit.priceCents,
+              originalCents: hit.originalCents,
+              discountPct: hit.discountPct,
+              currency: hit.currency,
+              storeLowCents: hit.storeLowCents,
+            })
+          }
+        }
+        return { prices }
+      }
+    }
+  }
+
+  return { prices, error: tier1Err, errorCode: 'UPSTREAM_ERROR' }
+}
+
 /** 查询单个 Steam 游戏完整价格与史低数据，并更新 D1 缓存 */
 export async function fetchSteamPriceCard(
   ctx: Pick<PluginContext<Config>, 'config' | 'db' | 'logger'>,
@@ -316,7 +793,7 @@ export async function fetchSteamPriceCard(
   options: { country?: SteamCountry; knownName?: string; signal?: AbortSignal; now?: number } = {},
 ): Promise<
   | { card: SteamPriceCardData; error?: never; errorCode?: never }
-  | { card: null; error: string; errorCode: 'UPSTREAM_ERROR' | 'NOT_FOUND' }
+  | { card: null; error: string; errorCode: SteamErrorCode }
 > {
   throwIfAborted(options.signal)
   const country = options.country ?? ctx.config.steam_country ?? DEFAULT_CONFIG.steam_country
@@ -325,15 +802,19 @@ export async function fetchSteamPriceCard(
   const itadKey = (ctx.config.itad_api_key ?? '').trim()
 
   const cached = await getSteamGameCache(ctx.db, country, appid)
-  const liveRes = await fetchSteamSingleApp(appid, country, timeoutMs, options.signal)
+  const liveRes = await fetchSteamSingleApp(appid, country, timeoutMs, {
+    steamProxyUrl: ctx.config.steam_proxy_url,
+    itadApiKey: itadKey,
+    cachedItadId: cached?.itadId ?? null,
+    fallbackName: options.knownName || cached?.name,
+    signal: options.signal,
+  })
   if (!liveRes.detail) {
-    return liveRes.error
-      ? { card: null, error: liveRes.error, errorCode: 'UPSTREAM_ERROR' }
-      : { card: null, error: `未找到 Steam AppID ${appid}（可能不存在或当前区域不可见）`, errorCode: 'NOT_FOUND' }
+    return { card: null, error: liveRes.error, errorCode: liveRes.errorCode }
   }
 
   const detail = liveRes.detail
-  let itadId = cached?.itadId ?? null
+  let itadId = liveRes.resolvedItadId ?? cached?.itadId ?? null
   let itadHit: ItadStoreLowEntry | undefined
   let itadError: string | undefined
 
@@ -355,6 +836,9 @@ export async function fetchSteamPriceCard(
       } else {
         itadHit = storeLow.entries.get(itadId)
       }
+    }
+    if (!itadHit && liveRes.fallbackStoreLowCents != null) {
+      itadHit = { histLowCents: liveRes.fallbackStoreLowCents, histLowAt: null, currency: detail.currency }
     }
   }
 
@@ -468,7 +952,9 @@ export async function pollSteamSubscriptions(
   const cachedMap = await getSteamGamesCacheBatch(ctx.db, allCacheKeys)
 
   const byCountry = new Map<SteamCountry, Array<{ cacheKey: string; appid: number; name: string }>>()
-  for (const key of allCacheKeys.sort((a, b) => (cachedMap.get(a)?.updatedAt ?? 0) - (cachedMap.get(b)?.updatedAt ?? 0)).slice(0, MAX_STEAM_POLL_GAMES)) {
+  for (const key of allCacheKeys
+    .sort((a, b) => (cachedMap.get(a)?.updatedAt ?? 0) - (cachedMap.get(b)?.updatedAt ?? 0))
+    .slice(0, MAX_STEAM_POLL_GAMES)) {
     const item = uniqueMap.get(key)!
     const list = byCountry.get(item.country) ?? []
     list.push({ cacheKey: key, appid: item.appid, name: item.name })
@@ -483,22 +969,33 @@ export async function pollSteamSubscriptions(
   for (const [country, group] of byCountry.entries()) {
     const upsertCost = Math.ceil(group.length / 7)
     if (!budget.canReserve(1 + upsertCost)) break
-    budget.charge(1)
 
-    const batchRes = await fetchSteamBatchPrices(group.map((g) => g.appid), country, timeoutMs)
+    const itadIdByApp = new Map<number, string>()
+    for (const item of group) {
+      const id = cachedMap.get(item.cacheKey)?.itadId
+      if (id) itadIdByApp.set(item.appid, id)
+    }
+
+    const batchRes = await fetchSteamBatchPrices(
+      group.map((g) => g.appid),
+      country,
+      timeoutMs,
+      {
+        steamProxyUrl: ctx.config.steam_proxy_url,
+        itadApiKey: itadKey,
+        itadIdByApp,
+        budget,
+        reserveForUpsert: upsertCost,
+      },
+    )
     if (batchRes.error) {
       ctx.logger.warn('Steam 批量轮询价格失败', { country, count: group.length, error: batchRes.error })
+      if (batchRes.errorCode === 'SSRF_OR_INVALID_ADDRESS') break
       continue
     }
 
-    const itadIdByApp = new Map<number, string>()
-    const missingItad: number[] = []
     if (itadKey) {
-      for (const item of group) {
-        const id = cachedMap.get(item.cacheKey)?.itadId
-        if (id) itadIdByApp.set(item.appid, id)
-        else missingItad.push(item.appid)
-      }
+      const missingItad = group.map((g) => g.appid).filter((id) => !itadIdByApp.has(id))
       if (missingItad.length > 0 && budget.canReserve(2 + upsertCost)) {
         budget.charge(1)
         const lookup = await lookupItadIds(missingItad, timeoutMs)
@@ -521,6 +1018,9 @@ export async function pollSteamSubscriptions(
       if (!live) continue
       const cached = cachedMap.get(item.cacheKey)
       const itadId = itadIdByApp.get(item.appid) ?? cached?.itadId ?? null
+      const itadHit =
+        (itadId ? itadStoreLow.get(itadId) : undefined) ??
+        (live.storeLowCents != null ? { histLowCents: live.storeLowCents, histLowAt: null, currency: live.currency } : undefined)
       const merged = buildSteamGameRecord({
         appid: item.appid,
         country,
@@ -531,7 +1031,7 @@ export async function pollSteamSubscriptions(
         currency: live.currency,
         cached,
         itadId,
-        itadHit: itadId ? itadStoreLow.get(itadId) : undefined,
+        itadHit,
         now,
       })
       prevSeenLowMap.set(item.cacheKey, merged.prevSeenLow)
@@ -543,7 +1043,15 @@ export async function pollSteamSubscriptions(
 
   const cooldownMs = clampInt(ctx.config.notify_cooldown_hours, DEFAULT_CONFIG.notify_cooldown_hours, 1, 168) * 3600_000
   const resetPriceSubKeys: string[] = []
-  const alerts: Array<{ subKey: string; scene: SteamSubscription['scene']; targetId: string; failCount: number; message: string; priceCents: number; logMeta: Record<string, unknown> }> = []
+  const alerts: Array<{
+    subKey: string
+    scene: SteamSubscription['scene']
+    targetId: string
+    failCount: number
+    message: string
+    priceCents: number
+    logMeta: Record<string, unknown>
+  }> = []
 
   for (const sub of activeSubs) {
     const cacheKey = makeSteamCacheKey(sub.country, sub.appid)

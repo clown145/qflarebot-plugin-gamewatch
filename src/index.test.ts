@@ -19,6 +19,7 @@ import { createMockContext, createRecordingApi, runButton, runCommand } from '@q
 import plugin, { type Config } from './index.js'
 import { fetchJson, readBoundedText } from './http.js'
 import { computeNextServerState, probeGameServer } from './server.js'
+import { applySteamProxy, searchSteamStore } from './steam.js'
 import { validateHostPort, validateHttpUrl } from './ssrf.js'
 import {
   initStore,
@@ -130,6 +131,46 @@ function steamDetailsJson(
   })
 }
 
+function parseSteamInputJson(url: string): Record<string, unknown> {
+  const raw = new URL(url).searchParams.get('input_json')
+  return raw ? (JSON.parse(raw) as Record<string, unknown>) : {}
+}
+
+function steamBrowseJson(
+  items: Array<{
+    appid: number
+    name?: string
+    success?: number
+    isFree?: boolean
+    finalCents?: number | null
+    originalCents?: number | null
+    discountPct?: number
+  }>,
+) {
+  return Response.json({
+    response: {
+      store_items: items.map((it) => ({
+        id: it.appid,
+        appid: it.appid,
+        success: it.success ?? 1,
+        ...(it.name !== undefined ? { name: it.name } : {}),
+        ...(it.isFree !== undefined ? { is_free: it.isFree } : {}),
+        ...(it.finalCents !== undefined && it.finalCents !== null
+          ? {
+              best_purchase_option: {
+                final_price_in_cents: String(it.finalCents),
+                ...(it.originalCents !== undefined && it.originalCents !== null && it.originalCents !== it.finalCents
+                  ? { original_price_in_cents: String(it.originalCents) }
+                  : {}),
+                ...(it.discountPct !== undefined && it.discountPct > 0 ? { discount_pct: it.discountPct } : {}),
+              },
+            }
+          : {}),
+      })),
+    },
+  })
+}
+
 function mcStatusJson(online: boolean, players = 0, names: string[] = [], version = 'Paper 1.21.4', motd = '§6Welcome §lMC') {
   return Response.json({
     online,
@@ -198,6 +239,7 @@ describe('manifest, metadata & core primitives', () => {
     expect(manifest.buttons.map((b) => b.id)).toEqual(['gw_pick0', 'gw_pick1', 'gw_pick2', 'gw_pick3', 'gw_pick4', 'gw_sub', 'gw_sub_alt'])
 
     const props = (manifest.configSchema as { properties: Record<string, Record<string, unknown>> }).properties
+    expect(props['steam_proxy_url']).toBeDefined()
     expect(props['itad_api_key']?.['writeOnly']).toBe(true)
     expect(props['steam_web_api_key']?.['writeOnly']).toBe(true)
     expect(props['custom_probe_token']?.['writeOnly']).toBe(true)
@@ -291,18 +333,19 @@ describe('SSRF protection', () => {
   })
 })
 
-describe('Steam query, ITAD storelow/v2 & caching', () => {
-  it('搜索候选点选、仅采信 ITAD storelow/v2 Steam(61)、二次查询复用 D1 缓存 itad_id 且按钮保留区域', async () => {
+describe('Steam query, 3-tier fallback, proxy SSRF, ITAD storelow/v2 & caching', () => {
+  it('主通道 api.steampowered.com 搜索候选点选、仅采信 ITAD storelow/v2 Steam(61)、二次查询复用 D1 缓存 itad_id 且按钮保留区域', async () => {
     const fetchSpy = mockFetch((url) => {
-      if (url.includes('storesearch')) {
-        return Response.json({
-          items: [
-            { id: 1245620, name: 'ELDEN RING', price: { currency: 'CNY', initial: 29800, final: 17880 } },
-            { id: 730, name: 'Counter-Strike 2' },
-          ],
-        })
+      if (url.includes('SearchSuggestions/v1')) {
+        return steamBrowseJson([
+          { appid: 1245620, name: 'ELDEN RING', finalCents: 17880, originalCents: 29800, discountPct: 40 },
+          { appid: 730, name: 'Counter-Strike 2', isFree: true },
+          { appid: 999001, name: 'Upcoming Game' },
+        ])
       }
-      if (url.includes('appids=1245620')) return steamDetailsJson(1245620, '艾尔登法环', { initial: 29800, final: 17880, discount_percent: 40 })
+      if (url.includes('GetItems/v1')) {
+        return steamBrowseJson([{ appid: 1245620, name: '艾尔登法环', finalCents: 17880, originalCents: 29800, discountPct: 40 }])
+      }
       if (url.includes('/lookup/id/shop/61/v1')) return Response.json({ 'app/1245620': 'itad-elden' })
       if (url.includes('/games/storelow/v2')) {
         return Response.json([
@@ -322,7 +365,11 @@ describe('Steam query, ITAD storelow/v2 & caching', () => {
 
     const searchRes = await runCommand(plugin, 'steam', 'Elden Ring', { ctx })
     assertValidKeyboard(searchRes.replies[0])
-    expect(getMarkdown(searchRes.replies[0])).toContain('免费/暂无定价')
+    const searchMd = getMarkdown(searchRes.replies[0])
+    expect(searchMd).toContain('现价：免费')
+    expect(searchMd).toContain('免费/暂无定价')
+    // 主通道成功时绝不请求 store.steampowered.com
+    expect(fetchSpy.mock.calls.some(([u]) => String(u).includes('store.steampowered.com'))).toBe(false)
 
     const pickBtn = findButton(searchRes.replies[0], 'gw_pick0')!
     const pickRes = await runButton(plugin, 'gw_pick0', pickBtn.action.data!, { ctx })
@@ -343,13 +390,209 @@ describe('Steam query, ITAD storelow/v2 & caching', () => {
     expect((await ctx.db.first<{ country: string }>('SELECT country FROM {steam_subs} WHERE appid = 1245620'))?.country).toBe('JP')
   })
 
+  it('主通道 api.steampowered.com 正常返回 0 命中或 success!=1 时直接判 NOT_FOUND，不误触发 Tier 2/3 降级', async () => {
+    const fetchSpy = mockFetch((url) => {
+      if (url.includes('SearchSuggestions/v1')) return Response.json({ response: {} })
+      if (url.includes('GetItems/v1')) return steamBrowseJson([{ appid: 99999999, success: 2 }])
+      return new Response('should not be called', { status: 500 })
+    })
+
+    const { ctx } = await setupContext({ config: { itad_api_key: 'itad-k' } })
+    const noHit = await invokeTool(ctx, 'steam_price', { query: '不存在的游戏xyz' })
+    expect(noHit.status).toBe('failed')
+    expect(noHit.error).toMatchObject({ code: 'NOT_FOUND', retryable: false })
+
+    const noApp = await invokeTool(ctx, 'steam_price', { query: '99999999' })
+    expect(noApp.status).toBe('failed')
+    expect(noApp.error).toMatchObject({ code: 'NOT_FOUND', retryable: false })
+    expect(fetchSpy.mock.calls.some(([u]) => String(u).includes('store.steampowered.com') || String(u).includes('isthereanydeal.com'))).toBe(false)
+  })
+
+  it('Tier 1 (api.steampowered.com) 403 自动降级 Tier 2 (store.steampowered.com) 并携带真实浏览器请求头', async () => {
+    const seenHeaders: Array<{ url: string; ua: string | null; lang: string | null }> = []
+    mockFetch((url, init) => {
+      const h = new Headers(init?.headers)
+      seenHeaders.push({ url, ua: h.get('user-agent'), lang: h.get('accept-language') })
+      if (url.includes('api.steampowered.com')) return new Response('forbidden', { status: 403 })
+      if (url.includes('store.steampowered.com/api/storesearch')) {
+        return Response.json({
+          items: [{ id: 1245620, name: 'ELDEN RING', price: { currency: 'CNY', initial: 29800, final: 17880 } }],
+        })
+      }
+      if (url.includes('store.steampowered.com/api/appdetails')) {
+        return steamDetailsJson(1245620, '艾尔登法环', { initial: 29800, final: 17880, discount_percent: 40 })
+      }
+      return new Response('not found', { status: 404 })
+    })
+
+    const { ctx } = await setupContext()
+    const res = await invokeTool(ctx, 'steam_price', { query: 'ELDEN RING' })
+    expect(res.status).toBe('success')
+    expect((res.output as { card: { appid: number; priceCents: number } }).card).toMatchObject({ appid: 1245620, priceCents: 17880 })
+
+    // 断言 Tier 1 与 Tier 2 均携带浏览器 User-Agent 与 Accept-Language
+    const t1 = seenHeaders.find((s) => s.url.includes('api.steampowered.com'))
+    const t2 = seenHeaders.find((s) => s.url.includes('store.steampowered.com'))
+    expect(t1?.ua).toContain('Mozilla/5.0')
+    expect(t1?.lang).toContain('zh-CN')
+    expect(t2?.ua).toContain('Mozilla/5.0')
+    expect(t2?.lang).toContain('zh-CN')
+
+    // Cron 批量轮询同样在 Tier 1 403 时自动降级 Tier 2 (appdetails?filters=price_overview) 并推送
+    await upsertSteamSub(ctx.db, {
+      scene: 'group', targetId: 'g-t2', appid: 1245620, country: 'CN', gameName: '艾尔登法环', mode: 'any_sale', targetCents: null, createdBy: 'u1',
+    })
+    await runPollCron(ctx, T0)
+    expect(ctx.api.calls.filter((c) => c.path === 'send:group:g-t2')).toHaveLength(1)
+    expect(seenHeaders.some((s) => s.url.includes('filters=price_overview') && s.ua?.includes('Mozilla/5.0'))).toBe(true)
+  })
+
+  it('Tier 1 与 Tier 2 同时 403 时自动降级 Tier 3 (ITAD) 完成搜索、单游戏查价与 Cron 批量轮询推送', async () => {
+    mockFetch((url) => {
+      if (url.includes('steampowered.com')) return new Response('akamai 403', { status: 403 })
+      if (url.includes('/games/search/v1')) {
+        return Response.json([{ id: 'itad-elden', title: 'ELDEN RING' }])
+      }
+      if (url.includes('/lookup/shop/61/id/v1')) {
+        return Response.json({ 'itad-elden': ['app/1245620'] })
+      }
+      if (url.includes('/lookup/id/shop/61/v1')) {
+        return Response.json({ 'app/1245620': 'itad-elden' })
+      }
+      if (url.includes('/games/prices/v3')) {
+        return Response.json([
+          {
+            id: 'itad-elden',
+            deals: [
+              {
+                shop: { id: 61, name: 'Steam' },
+                price: { amount: 149, amountInt: 14900, currency: 'CNY' },
+                regular: { amount: 298, amountInt: 29800, currency: 'CNY' },
+                cut: 50,
+                storeLow: { amount: 149, amountInt: 14900, currency: 'CNY' },
+              },
+            ],
+          },
+        ])
+      }
+      if (url.includes('/games/storelow/v2')) {
+        return Response.json([
+          {
+            id: 'itad-elden',
+            lows: [{ shop: { id: 61 }, price: { amount: 149, amountInt: 14900, currency: 'CNY' }, cut: 50, timestamp: '2025-11-20T00:00:00Z' }],
+          },
+        ])
+      }
+      return new Response('not found', { status: 404 })
+    })
+
+    const { ctx } = await setupContext({ config: { itad_api_key: 'itad-k', steam_poll_minutes: 60 } })
+
+    // 1) 搜索降级到 ITAD（search/v1 + reverse lookup + prices/v3）
+    const searchRes = await searchSteamStore('Elden', 'CN', 5000, { itadApiKey: 'itad-k' })
+    expect(searchRes.error).toBeUndefined()
+    expect(searchRes.hits).toHaveLength(1)
+    expect(searchRes.hits[0]).toMatchObject({ appid: 1245620, name: 'ELDEN RING', priceCents: 14900, discountPct: 50 })
+
+    // 2) 单游戏查价降级到 ITAD prices/v3 + storelow/v2
+    const priceRes = await invokeTool(ctx, 'steam_price', { query: '1245620' })
+    expect(priceRes.status).toBe('success')
+    expect((priceRes.output as { card: { priceCents: number; histLowCents: number; histLowStatus: string } }).card).toMatchObject({
+      priceCents: 14900,
+      histLowCents: 14900,
+      histLowStatus: 'match_low',
+    })
+
+    // 3) Cron 批量轮询同样降级到 ITAD prices/v3 并成功推送
+    await upsertSteamSub(ctx.db, {
+      scene: 'group', targetId: 'g-itad', appid: 1245620, country: 'CN', gameName: 'ELDEN RING', mode: 'any_sale', targetCents: null, createdBy: 'u1',
+    })
+    await runPollCron(ctx, T0)
+    expect(ctx.api.calls.filter((c) => c.path === 'send:group:g-itad')).toHaveLength(1)
+  })
+
+  it('Tier 1 请求期间 AbortSignal 中止立即透传 AbortError，不触发 Tier 2/3 降级', async () => {
+    const ac = new AbortController()
+    const fetchSpy = mockFetch((_url, init) => {
+      ac.abort(new Error('caller cancelled'))
+      if (init?.signal?.aborted) {
+        const err = new Error('aborted')
+        err.name = 'AbortError'
+        throw err
+      }
+      return new Response('err', { status: 403 })
+    })
+
+    const { ctx } = await setupContext({ config: { itad_api_key: 'itad-k' } })
+    await expect(invokeTool(ctx, 'steam_price', { query: 'Elden Ring' }, ACTOR_G1, 'k-abort', ac.signal)).rejects.toMatchObject({ name: 'AbortError' })
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+    expect(String(fetchSpy.mock.calls[0]?.[0])).toContain('api.steampowered.com')
+  })
+
+  it('steam_proxy_url 支持 {url} 与 ?url= 重写、绝不代理 ITAD、拦截内网代理且代理 302 触发 SSRF 拒跟', async () => {
+    // 1) 模板与拼接单元测试 + SSRF 拦截
+    const t1 = applySteamProxy('https://api.steampowered.com/x?a=1', 'https://proxy.example.com/fetch?target={url}')
+    expect(t1.ok && t1.proxied && t1.url === 'https://proxy.example.com/fetch?target=https%3A%2F%2Fapi.steampowered.com%2Fx%3Fa%3D1').toBe(true)
+
+    const t2 = applySteamProxy('https://api.steampowered.com/x', 'https://proxy.example.com/steam')
+    expect(t2.ok && t2.proxied && t2.url === 'https://proxy.example.com/steam?url=https%3A%2F%2Fapi.steampowered.com%2Fx').toBe(true)
+
+    const t3 = applySteamProxy('https://api.steampowered.com/x', 'https://proxy.example.com/steam?token=abc')
+    expect(t3.ok && t3.proxied && t3.url === 'https://proxy.example.com/steam?token=abc&url=https%3A%2F%2Fapi.steampowered.com%2Fx').toBe(true)
+
+    expect(applySteamProxy('https://api.steampowered.com/x', 'http://127.0.0.1:8080').ok).toBe(false)
+    expect(applySteamProxy('https://api.steampowered.com/x', 'http://169.254.169.254/{url}').ok).toBe(false)
+    expect(applySteamProxy('https://api.steampowered.com/x', 'https://{url}.evil.com/p').ok).toBe(false)
+
+    // 2) 合法代理只代理 Steam 域名，ITAD 直连且代理请求带 redirect: 'manual'
+    const calls: Array<{ url: string; redirect?: RequestInit['redirect'] }> = []
+    mockFetch((url, init) => {
+      calls.push({ url, redirect: init?.redirect })
+      if (url.startsWith('https://proxy.example.com/p?url=')) {
+        return steamBrowseJson([{ appid: 1245620, name: '艾尔登法环', finalCents: 17880, originalCents: 29800, discountPct: 40 }])
+      }
+      if (url.includes('/lookup/id/shop/61/v1')) return Response.json({ 'app/1245620': 'itad-elden' })
+      if (url.includes('/games/storelow/v2')) {
+        return Response.json([{ id: 'itad-elden', lows: [{ shop: { id: 61 }, price: { amount: 178.8, amountInt: 17880, currency: 'CNY' }, timestamp: '2025-06-27T00:00:00Z' }] }])
+      }
+      return new Response('unexpected', { status: 404 })
+    })
+    const { ctx: ctxProxy } = await setupContext({ config: { steam_proxy_url: 'https://proxy.example.com/p', itad_api_key: 'k' } })
+    const proxyRes = await invokeTool(ctxProxy, 'steam_price', { query: '1245620' })
+    expect(proxyRes.status).toBe('success')
+    expect(calls[0]?.url.startsWith('https://proxy.example.com/p?url=https%3A%2F%2Fapi.steampowered.com')).toBe(true)
+    expect(calls[0]?.redirect).toBe('manual')
+    expect(calls.filter((c) => c.url.includes('isthereanydeal.com')).every((c) => c.url.startsWith('https://api.isthereanydeal.com/'))).toBe(true)
+
+    // 3) 非法内网代理直接报 SSRF_OR_INVALID_ADDRESS (retryable: false)，绝不静默降级直连
+    const directSpy = mockFetch(() => steamBrowseJson([{ appid: 1245620, name: 'Should Not Hit' }]))
+    const { ctx: ctxBadProxy } = await setupContext({ config: { steam_proxy_url: 'http://127.0.0.1:8080/proxy' } })
+    const badRes = await invokeTool(ctxBadProxy, 'steam_price', { query: '1245620' })
+    expect(badRes.status).toBe('failed')
+    expect(badRes.error).toMatchObject({ code: 'SSRF_OR_INVALID_ADDRESS', retryable: false })
+    expect(directSpy).not.toHaveBeenCalled()
+
+    // 4) 代理返回 302 重定向到内网元数据地址时由 redirect:'manual' 拦下并报 SSRF_OR_INVALID_ADDRESS
+    const redirSpy = mockFetch(() => new Response('', { status: 302, headers: { location: 'http://169.254.169.254/latest/' } }))
+    const { ctx: ctxRedirProxy } = await setupContext({ config: { steam_proxy_url: 'https://proxy.example.com/p' } })
+    const redirRes = await invokeTool(ctxRedirProxy, 'steam_price', { query: '1245620' })
+    expect(redirRes.status).toBe('failed')
+    expect(redirRes.error).toMatchObject({ code: 'SSRF_OR_INVALID_ADDRESS', retryable: false })
+    expect(redirSpy).toHaveBeenCalledTimes(1)
+  })
+
   it('ITAD 正确缩放零小数货币 JPY（amount * 100）、拒绝跨币种混算，且 upsertSteamGames 换币种不留脏值', async () => {
     mockFetch((url) => {
-      if (url.includes('appids=1245620') && url.includes('cc=JP')) {
-        return steamDetailsJson(1245620, 'ELDEN RING', { initial: 924000, final: 902000, discount_percent: 2, currency: 'JPY' })
-      }
-      if (url.includes('appids=1091500') && url.includes('cc=CN')) {
-        return steamDetailsJson(1091500, '赛博朋克 2077', { initial: 29800, final: 14900, discount_percent: 50, currency: 'CNY' })
+      if (url.includes('GetItems/v1')) {
+        const input = parseSteamInputJson(url) as { ids?: Array<{ appid?: number }>; context?: { country_code?: string } }
+        const appid = input.ids?.[0]?.appid
+        const cc = input.context?.country_code
+        if (appid === 1245620 && cc === 'JP') {
+          return steamBrowseJson([{ appid: 1245620, name: 'ELDEN RING', finalCents: 902000, originalCents: 924000, discountPct: 2 }])
+        }
+        if (appid === 1091500 && cc === 'CN') {
+          return steamBrowseJson([{ appid: 1091500, name: '赛博朋克 2077', finalCents: 14900, originalCents: 29800, discountPct: 50 }])
+        }
       }
       if (url.includes('/lookup/id/shop/61/v1')) return Response.json({ 'app/1245620': 'itad-jp', 'app/1091500': 'itad-usd' })
       if (url.includes('/games/storelow/v2') && url.includes('country=JP')) {
@@ -378,8 +621,8 @@ describe('Steam query, ITAD storelow/v2 & caching', () => {
 
   it('未配置 ITAD Key 或 ITAD 502 时优雅降级展示 Steam 现价与本地追踪最低价', async () => {
     mockFetch((url) =>
-      url.includes('appdetails')
-        ? steamDetailsJson(1091500, '赛博朋克 2077', { initial: 29800, final: 14900, discount_percent: 50 })
+      url.includes('GetItems/v1')
+        ? steamBrowseJson([{ appid: 1091500, name: '赛博朋克 2077', finalCents: 14900, originalCents: 29800, discountPct: 50 }])
         : new Response('bad gateway', { status: 502 }),
     )
 
@@ -395,16 +638,19 @@ describe('Steam query, ITAD storelow/v2 & caching', () => {
 describe('Steam subscriptions, sale cycles & cron staggering', () => {
   it('/steam 订阅 中文带数字标题不误拆目标价，裸数字无命中再回退拆价，列表/退订/上限正常', async () => {
     mockFetch((url) => {
-      if (url.includes('storesearch')) {
-        const term = new URL(url).searchParams.get('term')
-        if (term === '赛博朋克 2077') return Response.json({ items: [{ id: 1091500, name: '赛博朋克 2077' }] })
-        if (term === '生化危机 4') return Response.json({ items: [{ id: 2050650, name: '生化危机 4' }] })
-        if (term === '艾尔登法环') return Response.json({ items: [{ id: 1245620, name: '艾尔登法环' }] })
-        return Response.json({ items: [] })
+      if (url.includes('SearchSuggestions/v1')) {
+        const term = parseSteamInputJson(url).search_term
+        if (term === '赛博朋克 2077') return steamBrowseJson([{ appid: 1091500, name: '赛博朋克 2077' }])
+        if (term === '生化危机 4') return steamBrowseJson([{ appid: 2050650, name: '生化危机 4' }])
+        if (term === '艾尔登法环') return steamBrowseJson([{ appid: 1245620, name: '艾尔登法环' }])
+        return steamBrowseJson([])
       }
-      if (url.includes('1091500')) return steamDetailsJson(1091500, '赛博朋克 2077', { initial: 29800, final: 29800, discount_percent: 0 })
-      if (url.includes('2050650')) return steamDetailsJson(2050650, '生化危机 4', { initial: 24800, final: 24800, discount_percent: 0 })
-      if (url.includes('1245620')) return steamDetailsJson(1245620, '艾尔登法环', { initial: 29800, final: 29800, discount_percent: 0 })
+      if (url.includes('GetItems/v1')) {
+        const appid = (parseSteamInputJson(url).ids as Array<{ appid: number }> | undefined)?.[0]?.appid
+        if (appid === 1091500) return steamBrowseJson([{ appid: 1091500, name: '赛博朋克 2077', finalCents: 29800, originalCents: 29800 }])
+        if (appid === 2050650) return steamBrowseJson([{ appid: 2050650, name: '生化危机 4', finalCents: 24800, originalCents: 24800 }])
+        if (appid === 1245620) return steamBrowseJson([{ appid: 1245620, name: '艾尔登法环', finalCents: 29800, originalCents: 29800 }])
+      }
       return new Response('not found', { status: 404 })
     })
 
@@ -420,7 +666,11 @@ describe('Steam subscriptions, sale cycles & cron staggering', () => {
 
   it('长促销同价不刷屏、再降立推、退促复位防抖动、改规则重置提醒状态、推送无裸 URL', async () => {
     let price = { initial: 29800, final: 17880, discount_percent: 40 }
-    mockFetch(() => steamDetailsJson(1245620, '艾尔登法环', price))
+    mockFetch(() =>
+      steamBrowseJson([
+        { appid: 1245620, name: '艾尔登法环', finalCents: price.final, originalCents: price.initial, discountPct: price.discount_percent },
+      ]),
+    )
 
     const { ctx } = await setupContext({ config: { steam_poll_minutes: 60, notify_cooldown_hours: 24 } })
     await runCommand(plugin, 'steam 订阅', '1245620 打折', { ctx, session: { targetId: 'g1' } })
@@ -463,7 +713,9 @@ describe('Steam subscriptions, sale cycles & cron staggering', () => {
   })
 
   it('Steam 连续推送失败 5 次自动暂停并记录警告', async () => {
-    mockFetch(() => steamDetailsJson(1245620, '艾尔登法环', { initial: 29800, final: 14900, discount_percent: 50 }))
+    mockFetch(() =>
+      steamBrowseJson([{ appid: 1245620, name: '艾尔登法环', finalCents: 14900, originalCents: 29800, discountPct: 50 }]),
+    )
     const { ctx, warnings } = await setupContext({ config: { steam_poll_minutes: 15 }, api: createFailingApi() })
     await upsertSteamSub(ctx.db, {
       scene: 'group', targetId: 'g-bad', appid: 1245620, country: 'CN', gameName: '艾尔登法环', mode: 'any_sale', targetCents: null, createdBy: 'u1',
@@ -476,15 +728,12 @@ describe('Steam subscriptions, sale cycles & cron staggering', () => {
   it('Cron 错峰单阶段执行、单次最多推 8 条，且先写游标防 1 分钟无限崩溃循环', async () => {
     let steamHits = 0
     let serverHits = 0
-    let crashNextSteam = false
+    let crashSteam = false
     mockFetch((url) => {
-      if (url.includes('store.steampowered.com')) {
+      if (url.includes('steampowered.com')) {
         steamHits += 1
-        if (crashNextSteam) {
-          crashNextSteam = false
-          throw new Error('simulated crash')
-        }
-        return steamDetailsJson(1245620, '艾尔登法环', { initial: 29800, final: 14900, discount_percent: 50 })
+        if (crashSteam) throw new Error('simulated crash')
+        return steamBrowseJson([{ appid: 1245620, name: '艾尔登法环', finalCents: 14900, originalCents: 29800, discountPct: 50 }])
       }
       serverHits += 1
       return mcStatusJson(true, 0)
@@ -517,11 +766,13 @@ describe('Steam subscriptions, sale cycles & cron staggering', () => {
     expect(await ctx.db.all('SELECT idem_key FROM {idem_keys}')).toHaveLength(0)
 
     // Tick 4 (+61m): 中途异常后游标已落库，+62m 不重入崩溃循环
-    crashNextSteam = true
+    crashSteam = true
     await runPollCron(ctx, T0 + 61 * 60_000)
-    expect(steamHits).toBe(2)
+    crashSteam = false
+    const hitsAfterCrash = steamHits
+    expect(hitsAfterCrash).toBeGreaterThan(1)
     await runPollCron(ctx, T0 + 62 * 60_000)
-    expect(steamHits).toBe(2)
+    expect(steamHits).toBe(hitsAfterCrash)
   })
 })
 
@@ -780,8 +1031,12 @@ describe('Game server probes, HTTP 3xx, AbortSignal & monitoring', () => {
 describe('core.tools idempotency, retryable flags & replySafe fallback', () => {
   it('retryable 标志精确区分瞬时与非瞬时错误，且 steam_subscribe 支持指定 country', async () => {
     mockFetch((url) => {
+      if (url.includes('GetItems/v1')) {
+        const appid = (parseSteamInputJson(url).ids as Array<{ appid: number }> | undefined)?.[0]?.appid
+        if (appid === 500500) return new Response('err', { status: 503 })
+        if (appid === 1245620) return steamBrowseJson([{ appid: 1245620, name: 'ELDEN RING', finalCents: 924000, originalCents: 924000 }])
+      }
       if (url.includes('appids=500500')) return new Response('err', { status: 503 })
-      if (url.includes('appids=1245620')) return steamDetailsJson(1245620, 'ELDEN RING', { initial: 924000, final: 924000, discount_percent: 0, currency: 'JPY' })
       return new Response('not found', { status: 404 })
     })
     const { ctx } = await setupContext()
@@ -800,7 +1055,7 @@ describe('core.tools idempotency, retryable flags & replySafe fallback', () => {
       retryable: true,
     })
 
-    mockFetch(() => steamDetailsJson(1245620, 'ELDEN RING', { initial: 924000, final: 924000, discount_percent: 0, currency: 'JPY' }))
+    mockFetch(() => steamBrowseJson([{ appid: 1245620, name: 'ELDEN RING', finalCents: 924000, originalCents: 924000 }]))
     const jpSub = await invokeTool(ctx, 'steam_subscribe', { action: 'add', query: '1245620', country: 'JP', mode: 'any_sale' })
     expect(jpSub.status).toBe('success')
     expect((jpSub.output as { subscription: { country: string } }).subscription.country).toBe('JP')
@@ -808,8 +1063,8 @@ describe('core.tools idempotency, retryable flags & replySafe fallback', () => {
 
   it('幂等键跨群隔离、后续更新不覆盖旧键，add 与 remove 均支持幂等重试', async () => {
     mockFetch((url) =>
-      url.includes('appids=1245620')
-        ? steamDetailsJson(1245620, '艾尔登法环', { initial: 29800, final: 17880, discount_percent: 40 })
+      url.includes('GetItems/v1')
+        ? steamBrowseJson([{ appid: 1245620, name: '艾尔登法环', finalCents: 17880, originalCents: 29800, discountPct: 40 }])
         : mcStatusJson(true, 1, ['Steve']),
     )
     const { ctx } = await setupContext()
@@ -832,7 +1087,7 @@ describe('core.tools idempotency, retryable flags & replySafe fallback', () => {
   })
 
   it('replySafe 频道降级纯文本，按钮发送失败回退纯文本，纯文本失败记录告警日志', async () => {
-    mockFetch(() => steamDetailsJson(1245620, '艾尔登法环', { initial: 29800, final: 17880, discount_percent: 40 }))
+    mockFetch(() => steamBrowseJson([{ appid: 1245620, name: '艾尔登法环', finalCents: 17880, originalCents: 29800, discountPct: 40 }]))
     const { ctx, warnings } = await setupContext()
 
     const guildRes = await runCommand(plugin, 'steam', '1245620', { ctx, session: { scene: 'guild', targetId: 'ch1' } })

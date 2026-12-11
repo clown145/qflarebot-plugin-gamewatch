@@ -223,8 +223,12 @@ export function createGameWatchService(ctx: PluginContext<Config>): GameWatchSer
     let appid = parseAppId(query)
     let knownName: string | undefined
     if (appid === null) {
-      const search = await searchSteamStore(query, country, timeoutMs(), signal)
-      if (search.error) return { ok: false, action: 'add', code: 'UPSTREAM_ERROR', error: search.error }
+      const search = await searchSteamStore(query, country, timeoutMs(), {
+        itadApiKey: ctx.config.itad_api_key,
+        steamProxyUrl: ctx.config.steam_proxy_url,
+        signal,
+      })
+      if (search.error) return { ok: false, action: 'add', code: search.errorCode ?? 'UPSTREAM_ERROR', error: search.error }
       const best = search.hits.find((h) => h.name.toLowerCase() === query.toLowerCase()) ?? search.hits[0]
       if (!best) return { ok: false, action: 'add', code: 'NOT_FOUND', error: `未找到与「${query}」相关的 Steam 游戏` }
       appid = best.appid
@@ -352,8 +356,12 @@ export function createGameWatchService(ctx: PluginContext<Config>): GameWatchSer
         return { ok: true, mode: 'single', country, card: res.card }
       }
 
-      const search = await searchSteamStore(query, country, timeoutMs(), signal)
-      if (search.error) return { ok: false, mode: 'not_found', code: 'UPSTREAM_ERROR', error: search.error }
+      const search = await searchSteamStore(query, country, timeoutMs(), {
+        itadApiKey: ctx.config.itad_api_key,
+        steamProxyUrl: ctx.config.steam_proxy_url,
+        signal,
+      })
+      if (search.error) return { ok: false, mode: 'not_found', code: search.errorCode ?? 'UPSTREAM_ERROR', error: search.error }
       if (search.hits.length === 0) return { ok: false, mode: 'not_found', code: 'NOT_FOUND', error: `未找到与「${query}」相关的 Steam 游戏` }
 
       if (search.hits.length === 1) {

@@ -17,7 +17,7 @@ QFlareBot **游戏雷达**插件：提供 **Steam 现价/史低查询与降价�
 | `/steam 退订 <AppID\|游戏名>` | `/steam unsub`、`/steam del` | 取消当前会话的指定游戏订阅 |
 | `/steam 列表` | `/steam list` | 查看当前会话全部 Steam 订阅与缓存现价 |
 
-> 免密钥即可使用 Steam 商店官方接口查询现价与本地追踪最低价；在面板配置免费的 IsThereAnyDeal API Key 后自动解锁精确 Steam 历史最低价与史低时间（自动缓存 `appid -> itad_id`）。
+> **多级高可用 Steam 查询链路**：默认优先直连免密钥的 Steam 官方 Web API 网关（`api.steampowered.com` 的 `IStoreQueryService/SearchSuggestions/v1` 与 `IStoreBrowseService/GetItems/v1`），规避 `store.steampowered.com` 对 Cloudflare Workers 节点的 403 拦截；主通道异常时自动降级到 `store.steampowered.com`（携带标准浏览器请求头），若配置了免费的 IsThereAnyDeal API Key 还可作为第三级搜索与现价兜底并解锁精确 Steam 历史最低价（自动缓存 `appid -> itad_id`）。如遇特定边缘节点仍受限，亦可配置可选的 `steam_proxy_url` 公网代理模板。
 
 ### 游戏服状态与上下线监控
 
@@ -47,7 +47,8 @@ QFlareBot **游戏雷达**插件：提供 **Steam 现价/史低查询与降价�
 | 配置键 | 默认值 | 说明 |
 | --- | --- | --- |
 | `steam_country` | `CN` | Steam 商店区域（`CN` / `HK` / `TW` / `US` / `JP`） |
-| `itad_api_key` | `""` | 选填（密钥），IsThereAnyDeal API Key，用于精确 Steam 史低 |
+| `steam_proxy_url` | `""` | 选填，Steam API 公网 `http(s)://` 反向代理模板（支持 `{url}` 占位符或自动追加 `?url=`，自动执行 SSRF 防护与禁用重定向跟随） |
+| `itad_api_key` | `""` | 选填（密钥），IsThereAnyDeal API Key，用于精确 Steam 史低及第三级搜索/现价兜底 |
 | `steam_web_api_key` | `""` | 选填（密钥），Steam Web API Key，用于查询 Steam 游戏服实时人数与地图 |
 | `custom_probe_url` | `""` | 选填，自定义 GameDig HTTP Probe 接口地址 |
 | `custom_probe_token` | `""` | 选填（密钥），自定义 Probe 的 Bearer 鉴权 Token |

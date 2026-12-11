@@ -132,6 +132,12 @@
         ],
         "default": "CN"
       },
+      "steam_proxy_url": {
+        "type": "string",
+        "title": "Steam API 反向代理地址",
+        "description": "选填，留空默认直连 Steam 官方 API 网关（`api.steampowered.com`）。若特定 Cloudflare 节点仍被拦截，可填写公网 `http(s)://` 代理模板（支持 `{url}` 占位符，或自动追加 `?url=` 参数）。",
+        "default": ""
+      },
       "itad_api_key": {
         "type": "string",
         "title": "IsThereAnyDeal API Key",
@@ -203,6 +209,7 @@
   },
   "defaultConfig": {
     "steam_country": "CN",
+    "steam_proxy_url": "",
     "itad_api_key": "",
     "steam_web_api_key": "",
     "custom_probe_url": "",
