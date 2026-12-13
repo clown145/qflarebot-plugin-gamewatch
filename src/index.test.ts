@@ -195,6 +195,8 @@ function assertValidKeyboard(msg: OutgoingMessage | undefined) {
     expect(row.buttons.length).toBeLessThanOrEqual(5)
     for (const btn of row.buttons) {
       expect(btn.render_data.label.length).toBeLessThanOrEqual(10)
+      expect(btn.render_data.visited_label).toBeTruthy()
+      expect(btn.render_data.visited_label!.length).toBeLessThanOrEqual(10)
       expect(btn.action.type).not.toBe(0)
       if (btn.id) {
         expect(ids.has(btn.id)).toBe(false)
@@ -1238,5 +1240,23 @@ describe('core.tools idempotency, retryable flags & replySafe fallback', () => {
     await steamCmd.handler({ session: failingSession, ctx, command: 'steam', args: [], argText: '' })
     expect(warnings.some((w) => w.message.includes('带按钮消息发送失败'))).toBe(true)
     expect(warnings.some((w) => w.message.includes('纯文本回退消息发送失败'))).toBe(true)
+
+    // 所有卡片按钮必须显式携带非空 visited_label（≤10 字符），防止 QQ 点击后变空白
+    mockFetch((url) =>
+      url.includes('SearchSuggestions')
+        ? steamBrowseJson([
+            { appid: 1245620, name: '艾尔登法环', finalCents: 29800, originalCents: 29800 },
+            { appid: 2622380, name: '艾尔登法环 黑夜君临', finalCents: 19800, originalCents: 19800 },
+          ])
+        : steamBrowseJson([{ appid: 1245620, name: '艾尔登法环', finalCents: 17880, originalCents: 29800, discountPct: 40 }]),
+    )
+    for (const msg of [
+      (await runCommand(plugin, 'steam', '', { ctx })).replies[0],
+      (await runCommand(plugin, 'steam', '艾尔登法环', { ctx })).replies[0],
+      (await runCommand(plugin, 'steam', '1245620', { ctx })).replies[0],
+      (await runCommand(plugin, 'srv', '', { ctx })).replies[0],
+    ]) {
+      assertValidKeyboard(msg)
+    }
   })
 })

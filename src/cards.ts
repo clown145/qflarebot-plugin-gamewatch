@@ -32,6 +32,17 @@ function numberedButtonLabel(index: number, title: string): string {
   return `${prefix}${clipButtonLabel(title, 10 - prefix.length)}`
 }
 
+/** QQ 客户端点击按钮后会切换为 visited_label；漏传会退成空串导致按钮文字变空白，统一显式填充 */
+function cbButton(label: string, data: string, opts: Parameters<typeof button.callback>[2] = {}): Button {
+  const text = clipButtonLabel(label)
+  return button.callback(text, data, { ...opts, visitedLabel: clipButtonLabel(opts.visitedLabel ?? text) })
+}
+
+function cmdButton(label: string, data: string, opts: Parameters<typeof button.command>[2] = {}): Button {
+  const text = clipButtonLabel(label)
+  return button.command(text, data, { ...opts, visitedLabel: clipButtonLabel(opts.visitedLabel ?? text) })
+}
+
 function escapeMarkdown(text: string): string {
   return text.replace(/([\\`*_~[\]()<>|])/g, '\\$1')
 }
@@ -105,9 +116,9 @@ export function buildSteamHelpMessage(config: Config): OutgoingMessage {
     text: mdToPlain(md),
     keyboard: keyboard([
       [
-        button.command('查游戏价格', '/steam ', { style: 1 }),
-        button.command('订阅降价', '/steam 订阅 ', { style: 1 }),
-        button.command('我的订阅', '/steam 列表', { style: 1, enter: true }),
+        cmdButton('查游戏价格', '/steam ', { style: 1 }),
+        cmdButton('订阅降价', '/steam 订阅 ', { style: 1 }),
+        cmdButton('我的订阅', '/steam 列表', { style: 1, enter: true }),
       ],
     ]),
   }
@@ -124,7 +135,7 @@ export function buildSteamCandidatesMessage(session: SteamSearchSession): Outgoi
       : formatPriceSummary(hit.priceCents, null, hit.discountPct, hit.currency, { emptyLabel: '免费/暂无定价' })
     mdLines.push(`**${num}. ${escapeMarkdown(hit.name)}**（AppID \`${hit.appid}\`）`, `现价：${pricePart}`)
     buttons.push(
-      button.callback(numberedButtonLabel(num, hit.name), `${session.id}:${idx}`, {
+      cbButton(numberedButtonLabel(num, hit.name), `${session.id}:${idx}`, {
         id: `gw_pick${idx}`,
         style: 1,
       }),
@@ -187,15 +198,15 @@ export function buildSteamPriceCardMessage(card: SteamPriceCardData): OutgoingMe
     text: mdToPlain(md),
     keyboard: keyboard([
       [
-        button.callback(card.itadConfigured ? '订阅史低' : '订阅降价', `${primaryMode}:${card.appid}:${card.country}`, {
+        cbButton(card.itadConfigured ? '订阅史低' : '订阅降价', `${primaryMode}:${card.appid}:${card.country}`, {
           id: 'gw_sub',
           style: 1,
         }),
-        button.callback(card.itadConfigured ? '订阅打折' : '订阅追踪低价', `${altMode}:${card.appid}:${card.country}`, {
+        cbButton(card.itadConfigured ? '订阅打折' : '订阅追踪低价', `${altMode}:${card.appid}:${card.country}`, {
           id: 'gw_sub_alt',
           style: 1,
         }),
-        button.command('设目标价', `/steam 订阅 ${card.appid} `, { style: 0 }),
+        cmdButton('设目标价', `/steam 订阅 ${card.appid} `, { style: 0 }),
       ],
     ]),
   }
@@ -242,9 +253,9 @@ export function buildServerHelpMessage(config: Config): OutgoingMessage {
     text: mdToPlain(md),
     keyboard: keyboard([
       [
-        button.command('查MC服', '/srv ', { style: 1 }),
-        button.command('订阅游戏服', '/srv 订阅 ', { style: 1 }),
-        button.command('已订阅列表', '/srv 列表', { style: 1, enter: true }),
+        cmdButton('查MC服', '/srv ', { style: 1 }),
+        cmdButton('订阅游戏服', '/srv 订阅 ', { style: 1 }),
+        cmdButton('已订阅列表', '/srv 列表', { style: 1, enter: true }),
       ],
     ]),
   }
